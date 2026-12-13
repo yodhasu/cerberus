@@ -1,0 +1,58 @@
+services:
+  # Isolated user workspace pod:
+  # - Mounts ONLY this user's persistent workspace volume
+  # - Has ZERO access to host files or LLM API keys
+  # - Not published on any public host port (internal network only)
+  pod-default:
+    build: ./pod-agent
+    restart: unless-stopped
+    environment:
+      POD_ID: default
+      POD_HOST: 0.0.0.0
+      POD_PORT: 4101
+      POD_TOKEN: ${POD_TOKEN:-dev-pod-token}
+      WORKSPACE_ROOT: /workspace
+      ISOLATION_MODE: docker
+    volumes:
+      - workspace-default:/workspace
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 2g
+
+  # Shared AI harness control plane:
+  # - Holds LLM API keys and session state
+  # - Never mounts user workspace volumes; talks to pod-default over internal HTTP
+  harness:
+    build: ./harness
+    restart: unless-stopped
+    depends_on:
+      - pod-default
+    env_file:
+      - .env
+    environment:
+      HARNESS_HOST: 0.0.0.0
+      HARNESS_PORT: 4100
+      HARNESS_INTERNAL_URL: http://harness:4100
+      POD_URL: http://pod-default:4101
+      POD_TOKEN: ${POD_TOKEN:-dev-pod-token}
+      HARNESS_DATA_DIR: /data/harness
+      CLAUDE_CONFIG_DIR: /data/harness/.claude
+    ports:
+      - "${HARNESS_PORT:-4100}:4100"
+    volumes:
+      - harness-data:/data/harness
+    networks:
+      - internal
+
+volumes:
+  workspace-default:
+  harness-data:
+
+networks:
+  internal:
+    driver: bridge

@@ -1,0 +1,14 @@
+{
+  "name": "cloud-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "setup": "npm --prefix pod-agent install && npm --prefix harness install",
+    "dev": "node scripts/dev.mjs",
+    "pod": "node pod-agent/src/server.ts",
+    "harness": "node harness/src/server.ts",
+    "check": "npm --prefix pod-agent run check && npm --prefix harness run check",
+    "test": "node scripts/smoke-test.mjs"
+  }
+}

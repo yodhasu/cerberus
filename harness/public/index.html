@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CloudWorkspace</title>
+  <style>
+    :root {
+      --bg: #0d1017;
+      --panel: #141923;
+      --panel-2: #1a2130;
+      --border: #263042;
+      --text: #e6edf7;
+      --muted: #8b98b0;
+      --accent: #6aa9ff;
+      --ok: #46d39a;
+      --warn: #f5b95e;
+      --err: #ff6b7a;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      height: 100vh;
+      display: grid;
+      grid-template-columns: 290px 1fr;
+      grid-template-rows: 48px 1fr;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      gap: 10px;
+    }
+    .brand { font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .pill.ok { color: var(--ok); border-color: #245745; }
+    .pill.warn { color: var(--warn); border-color: #614b22; }
+    .pill.err { color: var(--err); border-color: #5c2630; }
+    .header-right { display: flex; align-items: center; gap: 6px; }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .sidebar-actions {
+      padding: 10px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    button, select, input {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+    }
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #1e3a66; border-color: var(--accent); font-weight: 600; }
+    button.danger { background: #3b1c24; border-color: #7c303e; color: #ffb3bc; }
+    .section-header {
+      padding: 7px 12px;
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      border-top: 1px solid var(--border);
+      background: #111620;
+    }
+    #tree {
+      flex: 1;
+      overflow: auto;
+      padding: 6px 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    #sessions-list {
+      max-height: 180px;
+      overflow: auto;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    .tree-item, .sess-item {
+      cursor: pointer;
+      padding: 3px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tree-item:hover, .sess-item:hover { background: var(--panel-2); }
+    .sess-item.active { background: #1c2c47; color: var(--accent); font-weight: 600; }
+    main {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 6px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .tab { background: transparent; border: 1px solid transparent; color: var(--muted); }
+    .tab.active { background: var(--panel-2); border-color: var(--border); color: var(--text); }
+    .config-bar {
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      background: #111620;
+    }
+    .usage-bar {
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      background: #0f131c;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .usage-bar b { color: var(--text); font-weight: 600; }
+    .meter {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .meter-track {
+      width: 56px;
+      height: 6px;
+      background: var(--panel-2);
+      border-radius: 99px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .meter-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+      transition: width 0.2s;
+    }
+    .view { display: none; flex: 1; flex-direction: column; overflow: hidden; }
+    .view.active { display: flex; }
+    #messages {
+      flex: 1;
+      overflow: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .msg {
+      max-width: 920px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.5;
+    }
+    .msg.user { align-self: flex-end; background: #192942; border-color: #2c4a75; }
+    .msg.assistant { align-self: flex-start; background: var(--panel); width: 100%; }
+    .msg.status { align-self: center; font-size: 12px; color: var(--muted); border-style: dashed; padding: 6px 12px; }
+    .think-card, .tool-card {
+      margin: 6px 0;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #10141d;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow: hidden;
+    }
+    .think-card .tool-head { color: var(--muted); font-style: italic; }
+    .tool-head {
+      padding: 6px 10px;
+      display: flex;
+      justify-content: space-between;
+      cursor: pointer;
+      background: var(--panel-2);
+    }
+    .tool-body {
+      padding: 8px 10px;
+      white-space: pre-wrap;
+      max-height: 260px;
+      overflow: auto;
+      border-top: 1px solid var(--border);
+      display: none;
+    }
+    .tool-card.open .tool-body, .think-card.open .tool-body { display: block; }
+    .composer {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+    }
+    textarea {
+      flex: 1;
+      resize: none;
+      min-height: 44px;
+      max-height: 150px;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 14px;
+    }
+    #shell-out {
+      flex: 1;
+      overflow: auto;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      background: #0a0d12;
+    }
+    .editor-bar {
+      padding: 8px 12px;
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      background: #111620;
+    }
+    #editor-text {
+      flex: 1;
+      width: 100%;
+      border: none;
+      border-radius: 0;
+      resize: none;
+      max-height: none;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      background: #0a0d12;
+      color: var(--text);
+      outline: none;
+      tab-size: 2;
+    }
+    @media (max-width: 860px) {
+      body { grid-template-columns: 1fr; }
+      aside { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>CloudWorkspace</span>
+      <span id="pod-badge" class="pill">Pod: checking...</span>
+      <span id="auth-badge" class="pill">Auth: ...</span>
+      <span id="cap-badge" class="pill">Skills: 0 · MCP: 0</span>
+    </div>
+    <div class="header-right">
+      <button id="claude-login-btn" onclick="claudeLogin()" style="display:none">Claude Login</button>
+      <button onclick="resetSession()">New Chat</button>
+      <button onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <aside>
+    <div class="sidebar-actions">
+      <button class="primary" onclick="document.getElementById('zip-input').click()">Upload .zip</button>
+      <button onclick="document.getElementById('file-input').click()">Upload File</button>
+      <button onclick="exportZip()" style="grid-column: 1 / -1">Export Workspace (.zip)</button>
+      <input id="zip-input" type="file" accept=".zip" hidden onchange="uploadZip(this.files[0])" />
+      <input id="file-input" type="file" hidden onchange="uploadSingleFile(this.files[0])" />
+    </div>
+    <div class="section-header">
+      <span>/workspace</span>
+      <span id="ws-stats">0 files</span>
+    </div>
+    <div id="tree">Loading...</div>
+    <div class="section-header">
+      <span>Sessions (Shared)</span>
+      <span id="sess-count">0</span>
+    </div>
+    <div id="sessions-list"></div>
+  </aside>
+
+  <main>
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('chat', this)">AI Harness</button>
+      <button class="tab" onclick="switchTab('shell', this)">Pod Shell</button>
+      <button class="tab" id="tab-editor" onclick="switchTab('preview', this)">File Editor</button>
+    </div>
+
+    <div class="config-bar">
+      <select id="cfg-engine" onchange="onEngineChange()">
+        <option value="claude-code">Claude SDK (Login)</option>
+        <option value="custom">Custom Harness (API)</option>
+      </select>
+      <select id="cfg-provider" onchange="loadModels(true)">
+        <option value="anthropic">anthropic</option>
+        <option value="openai-responses">openai-responses</option>
+        <option value="openai-chat">openai-chat</option>
+        <option value="gemini">gemini</option>
+      </select>
+      <select id="cfg-model-select" style="min-width: 210px" onchange="onModelSelectChange()">
+        <option value="">Loading models...</option>
+      </select>
+      <input id="cfg-model-custom" placeholder="or custom model id" style="width: 155px; display:none" />
+      <input id="cfg-baseurl" placeholder="base URL (optional)" style="width: 175px" />
+      <input id="cfg-key" type="password" placeholder="API key (override)" style="width: 150px" />
+      <button onclick="loadModels(true)" title="Auto-detect available models">↻ Models</button>
+      <button class="primary" onclick="saveConfig()">Apply</button>
+    </div>
+
+    <div class="usage-bar" id="usage-bar">
+      <span>Tokens: <b id="u-tokens">0 in / 0 out</b></span>
+      <span>Cache Hit: <b id="u-cache">0%</b></span>
+      <span class="meter">
+        Context: <b id="u-ctx">—</b>
+        <span class="meter-track"><span class="meter-fill" id="u-ctx-bar"></span></span>
+      </span>
+      <span>Cost: <b id="u-cost">$0.0000</b></span>
+      <span id="u-limits-wrap" style="display:none">Limits: <b id="u-limits">—</b></span>
+      <span id="u-credits-wrap" style="display:none">Credits: <b id="u-credits">—</b></span>
+    </div>
+
+    <section id="view-chat" class="view active">
+      <div id="messages"></div>
+      <div class="composer">
+        <textarea id="prompt" placeholder="Ask the harness to work inside /workspace... (/clear, /engine claude-code|custom, /models, /status, /export)"></textarea>
+        <button id="send-btn" class="primary" onclick="sendChat()">Send</button>
+        <button id="stop-btn" class="danger" onclick="abortTurn()" style="display:none">Stop</button>
+      </div>
+    </section>
+
+    <section id="view-shell" class="view">
+      <div id="shell-out">Direct pod shell (runs inside isolated /workspace without LLM tokens).</div>
+      <div class="composer">
+        <input id="shell-cmd" placeholder="Enter command (e.g. ls -la, pwd, python3 --version)..." style="flex:1; font-family: var(--mono)" />
+        <button class="primary" onclick="runShell()">Run</button>
+      </div>
+    </section>
+
+    <section id="view-preview" class="view">
+      <div class="editor-bar">
+        <input id="editor-path" placeholder="path/to/file.ts (click file in tree or type new path)" style="flex:1; font-family: var(--mono)" />
+        <span id="editor-status" class="pill">Ready</span>
+        <button onclick="reloadEditorFile()">Reload</button>
+        <button class="primary" onclick="saveEditorFile()">Save (Ctrl+S)</button>
+      </div>
+      <textarea id="editor-text" spellcheck="false" placeholder="Click any file in /workspace to edit it, or type a new path above and press Save."></textarea>
+    </section>
+  </main>
+
+  <script>
+    const messagesEl = document.getElementById('messages')
+    const treeEl = document.getElementById('tree')
+    let ws
+    let currentAssistantEl = null
+    let currentTextEl = null
+    let currentThinkEl = null
+    let activeSessionId = ''
+    const toolCards = new Map()
+
+    function fmtK(n) {
+      if (!n) return '0'
+      return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'))
+      document.querySelectorAll('.view').forEach(v => v.classList.remove('active'))
+      btn.classList.add('active')
+      document.getElementById('view-' + name).classList.add('active')
+    }
+
+    function appendMsg(role, text) {
+      const div = document.createElement('div')
+      div.className = 'msg ' + role
+      div.textContent = text
+      messagesEl.appendChild(div)
+      messagesEl.scrollTop = messagesEl.scrollHeight
+      return div
+    }
+
+    function ensureAssistantBubble() {
+      if (!currentAssistantEl) {
+        currentAssistantEl = document.createElement('div')
+        currentAssistantEl.className = 'msg assistant'
+        currentTextEl = document.createElement('div')
+        currentAssistantEl.appendChild(currentTextEl)
+        messagesEl.appendChild(currentAssistantEl)
+      }
+      return currentAssistantEl
+    }
+
+    function renderStats(s) {
+      if (!s) return
+      document.getElementById('u-tokens').textContent = `${fmtK(s.tokensIn)} in / ${fmtK(s.tokensOut)} out`
+      document.getElementById('u-cache').textContent = `${s.cacheHitPct ?? 0}%`
+      document.getElementById('u-cost').textContent = `$${(s.costUsd || 0).toFixed(4)}`
+      if (s.context && s.context.max > 0) {
+        document.getElementById('u-ctx').textContent = `${fmtK(s.context.used)}/${fmtK(s.context.max)} (${s.context.pct}%)`
+        document.getElementById('u-ctx-bar').style.width = `${Math.min(100, s.context.pct)}%`
+      } else {
+        document.getElementById('u-ctx').textContent = '—'
+        document.getElementById('u-ctx-bar').style.width = '0%'
+      }
+      const lim = s.limits || {}
+      const parts = []
+      if (lim.fiveHour) parts.push(`5h ${lim.fiveHour.pct}%`)
+      if (lim.weekly) parts.push(`7d ${lim.weekly.pct}%`)
+      if (lim.weeklyOpus) parts.push(`opus ${lim.weeklyOpus.pct}%`)
+      const limWrap = document.getElementById('u-limits-wrap')
+      if (parts.length) {
+        limWrap.style.display = ''
+        document.getElementById('u-limits').textContent = parts.join(' · ')
+      } else {
+        limWrap.style.display = 'none'
+      }
+    }
+
+    async function refreshCredits() {
+      try {
+        const res = await fetch('/api/credits')
+        const data = await res.json()
+        const wrap = document.getElementById('u-credits-wrap')
+        if (data.credits && data.credits.available && typeof data.credits.remainingUsd === 'number') {
+          wrap.style.display = ''
+          document.getElementById('u-credits').textContent = `$${data.credits.remainingUsd.toFixed(2)} left (${data.credits.provider})`
+        } else {
+          wrap.style.display = 'none'
+        }
+      } catch {}
+    }
+
+    function renderHistory(records) {
+      messagesEl.innerHTML = ''
+      toolCards.clear()
+      currentAssistantEl = null
+      currentTextEl = null
+      currentThinkEl = null
+      const pendingToolCards = new Map()
+      let box = null
+
+      for (const r of records || []) {
+        if (r.type === 'user') {
+          box = null
+          appendMsg('user', r.text)
+        } else if (r.type === 'assistant') {
+          if (!box) {
+            box = document.createElement('div')
+            box.className = 'msg assistant'
+            messagesEl.appendChild(box)
+          }
+          const t = document.createElement('div')
+          t.textContent = r.text
+          box.appendChild(t)
+        } else if (r.type === 'tool_use') {
+          if (!box) {
+            box = document.createElement('div')
+            box.className = 'msg assistant'
+            messagesEl.appendChild(box)
+          }
+          const card = document.createElement('div')
+          card.className = 'tool-card'
+          card.innerHTML = `<div class="tool-head"><span>⚙ ${r.name}</span><span>done</span></div><div class="tool-body"></div>`
+          card.querySelector('.tool-head').onclick = () => card.classList.toggle('open')
+          card.querySelector('.tool-body').textContent = 'INPUT:\n' + JSON.stringify(r.input, null, 2)
+          box.appendChild(card)
+          pendingToolCards.set(r.id, card)
+        } else if (r.type === 'tool_result') {
+          const card = pendingToolCards.get(r.id)
+          if (card) {
+            const spans = card.querySelectorAll('.tool-head span')
+            spans[1].textContent = r.isError ? 'err' : 'ok'
+            spans[1].style.color = r.isError ? 'var(--err)' : 'var(--ok)'
+            card.querySelector('.tool-body').textContent += '\n\nOUTPUT:\n' + r.output
+          }
+        }
+      }
+      messagesEl.scrollTop = messagesEl.scrollHeight
+    }
+
+    function connectWs() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      ws = new WebSocket(`${proto}//${location.host}/ws`)
+      ws.onmessage = (e) => {
+        const ev = JSON.parse(e.data)
+        if (ev.t === 'hello' && ev.stats) {
+          renderStats(ev.stats)
+        } else if (ev.t === 'stats') {
+          renderStats(ev.stats)
+        } else if (ev.t === 'reasoning_delta') {
+          const box = ensureAssistantBubble()
+          if (!currentThinkEl) {
+            const card = document.createElement('div')
+            card.className = 'think-card'
+            card.innerHTML = `<div class="tool-head"><span>💭 Thinking...</span><span>click to expand</span></div><div class="tool-body"></div>`
+            card.querySelector('.tool-head').onclick = () => card.classList.toggle('open')
+            box.insertBefore(card, currentTextEl)
+            currentThinkEl = card.querySelector('.tool-body')
+          }
+          currentThinkEl.textContent += ev.text
+        } else if (ev.t === 'text_delta') {
+          ensureAssistantBubble()
+          currentTextEl.textContent += ev.text
+          messagesEl.scrollTop = messagesEl.scrollHeight
+        } else if (ev.t === 'tool_start') {
+          const box = ensureAssistantBubble()
+          const card = document.createElement('div')
+          card.className = 'tool-card'
+          card.innerHTML = `<div class="tool-head"><span>⚙ ${ev.name}</span><span>running...</span></div><div class="tool-body"></div>`
+          card.querySelector('.tool-head').onclick = () => card.classList.toggle('open')
+          card.querySelector('.tool-body').textContent = 'INPUT:\n' + JSON.stringify(ev.input, null, 2)
+          box.appendChild(card)
+          toolCards.set(ev.id, card)
+          currentTextEl = document.createElement('div')
+          box.appendChild(currentTextEl)
+          messagesEl.scrollTop = messagesEl.scrollHeight
+        } else if (ev.t === 'tool_done') {
+          const card = toolCards.get(ev.id)
+          if (card) {
+            const spans = card.querySelectorAll('.tool-head span')
+            spans[1].textContent = `${ev.ok ? 'ok' : 'err'} (${ev.durationMs}ms)`
+            spans[1].style.color = ev.ok ? 'var(--ok)' : 'var(--err)'
+            card.querySelector('.tool-body').textContent += '\n\nOUTPUT:\n' + ev.output
+          }
+          refreshTree()
+        } else if (ev.t === 'status') {
+          appendMsg('status', ev.message)
+        } else if (ev.t === 'turn_done') {
+          currentAssistantEl = null
+          currentTextEl = null
+          currentThinkEl = null
+          document.getElementById('stop-btn').style.display = 'none'
+          document.getElementById('send-btn').disabled = false
+          if (ev.error) appendMsg('status', 'Error: ' + ev.error)
+          else if (ev.interrupted) appendMsg('status', 'Turn aborted.')
+          refreshTree()
+          refreshSessions()
+          refreshCredits()
+        }
+      }
+      ws.onclose = () => setTimeout(connectWs, 1500)
+    }
+
+    async function handleSlashCommand(text) {
+      const parts = text.trim().split(/\s+/)
+      const cmd = parts[0].toLowerCase()
+      if (cmd === '/clear' || cmd === '/new') {
+        await resetSession()
+        return true
+      }
+      if (cmd === '/models') {
+        await loadModels(true)
+        appendMsg('status', 'Refreshed available models.')
+        return true
+      }
+      if (cmd === '/export') {
+        exportZip()
+        return true
+      }
+      if (cmd === '/engine' && (parts[1] === 'claude-code' || parts[1] === 'custom')) {
+        document.getElementById('cfg-engine').value = parts[1]
+        await onEngineChange()
+        await saveConfig()
+        return true
+      }
+      if (cmd === '/status') {
+        const res = await fetch('/api/status')
+        const d = await res.json()
+        appendMsg('status', `Engine: ${d.engine} | Session: ${d.sessionId.slice(0, 8)} | Pod: ${d.pod.connected ? d.pod.podId : 'offline'} | Turns: ${d.stats?.turns || 0}`)
+        return true
+      }
+      return false
+    }
+
+    async function sendChat() {
+      const ta = document.getElementById('prompt')
+      const text = ta.value.trim()
+      if (!text) return
+      ta.value = ''
+      if (text.startsWith('/') && (await handleSlashCommand(text))) return
+      if (!ws || ws.readyState !== 1) return
+      appendMsg('user', text)
+      document.getElementById('stop-btn').style.display = ''
+      document.getElementById('send-btn').disabled = true
+      ws.send(JSON.stringify({ t: 'chat', text }))
+    }
+
+    function abortTurn() {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'abort' }))
+    }
+
+    async function resetSession() {
+      const res = await fetch('/api/session/reset', { method: 'POST' })
+      const data = await res.json()
+      activeSessionId = data.sessionId
+      messagesEl.innerHTML = ''
+      renderStats(data.stats)
+      appendMsg('status', `Started new shared session (${data.sessionId.slice(0, 8)}).`)
+      refreshSessions()
+    }
+
+    function toggleEngineInputs() {
+      const isCustom = document.getElementById('cfg-engine').value === 'custom'
+      document.getElementById('cfg-provider').style.display = isCustom ? '' : 'none'
+      document.getElementById('cfg-baseurl').style.display = isCustom ? '' : 'none'
+      document.getElementById('cfg-key').style.display = isCustom ? '' : 'none'
+    }
+
+    async function onEngineChange() {
+      toggleEngineInputs()
+      await loadModels(false)
+    }
+
+    function onModelSelectChange() {
+      const val = document.getElementById('cfg-model-select').value
+      document.getElementById('cfg-model-custom').style.display = val === '__custom__' ? '' : 'none'
+    }
+
+    async function loadModels(forceRefresh = false) {
+      const eng = document.getElementById('cfg-engine').value
+      const prov = document.getElementById('cfg-provider').value
+      const baseUrl = document.getElementById('cfg-baseurl').value.trim()
+      const sel = document.getElementById('cfg-model-select')
+      sel.innerHTML = '<option value="">Detecting models...</option>'
+      try {
+        const qs = new URLSearchParams({ engine: eng, provider: prov, ...(baseUrl ? { baseUrl } : {}), ...(forceRefresh ? { refresh: '1' } : {}) })
+        const res = await fetch('/api/models?' + qs.toString())
+        const data = await res.json()
+        sel.innerHTML = ''
+        if (eng === 'claude-code') {
+          const defOpt = document.createElement('option')
+          defOpt.value = ''
+          defOpt.textContent = 'Default (Claude subscription)'
+          sel.appendChild(defOpt)
+        }
+        const list = data.models || []
+        for (const m of list) {
+          const opt = document.createElement('option')
+          opt.value = m.id
+          opt.textContent = m.displayName && m.displayName !== m.id ? `${m.displayName} (${m.id})` : m.id
+          sel.appendChild(opt)
+        }
+        const customOpt = document.createElement('option')
+        customOpt.value = '__custom__'
+        customOpt.textContent = 'Custom model id...'
+        sel.appendChild(customOpt)
+
+        const active = data.activeModel || ''
+        if ([...sel.options].some(o => o.value === active)) {
+          sel.value = active
+        } else if (active) {
+          sel.value = '__custom__'
+          document.getElementById('cfg-model-custom').value = active
+        }
+        onModelSelectChange()
+      } catch {
+        sel.innerHTML = '<option value="__custom__">Custom model id...</option>'
+        onModelSelectChange()
+      }
+    }
+
+    async function claudeLogin() {
+      const res = await fetch('/api/claude/login', { method: 'POST' })
+      const data = await res.json()
+      appendMsg('status', data.message || 'Started Claude login.')
+    }
+
+    async function refreshStatus() {
+      const res = await fetch('/api/status')
+      const data = await res.json()
+      activeSessionId = data.sessionId
+      const podBadge = document.getElementById('pod-badge')
+      if (data.pod.connected) {
+        podBadge.textContent = `Pod: ${data.pod.podId} (${data.pod.isolationMode}/${data.pod.platform})`
+        podBadge.className = 'pill ok'
+      } else {
+        podBadge.textContent = 'Pod: disconnected'
+        podBadge.className = 'pill err'
+      }
+
+      const authBadge = document.getElementById('auth-badge')
+      const loginBtn = document.getElementById('claude-login-btn')
+      if (data.engine === 'claude-code') {
+        if (data.claudeAuth && data.claudeAuth.loggedIn) {
+          authBadge.textContent = `Claude: ${data.claudeAuth.email || data.claudeAuth.subscription || 'logged in'}`
+          authBadge.className = 'pill ok'
+          loginBtn.style.display = 'none'
+        } else {
+          authBadge.textContent = 'Claude: not logged in'
+          authBadge.className = 'pill err'
+          loginBtn.style.display = ''
+        }
+      } else {
+        authBadge.textContent = data.harness.hasApiKey ? `API: ${data.harness.provider}` : 'API key: missing'
+        authBadge.className = 'pill ' + (data.harness.hasApiKey ? 'ok' : 'err')
+        loginBtn.style.display = 'none'
+      }
+
+      document.getElementById('cap-badge').textContent =
+        `Skills: ${data.harness.skillsCount || 0} · MCP: ${(data.harness.mcpServers || []).length}`
+
+      document.getElementById('cfg-engine').value = data.engine
+      document.getElementById('cfg-provider').value = data.harness.provider
+      document.getElementById('cfg-baseurl').value = data.harness.baseUrl || ''
+      toggleEngineInputs()
+      renderStats(data.stats)
+    }
+
+    async function saveConfig() {
+      const eng = document.getElementById('cfg-engine').value
+      const selVal = document.getElementById('cfg-model-select').value
+      const chosenModel = selVal === '__custom__' ? document.getElementById('cfg-model-custom').value.trim() : selVal
+      const body = {
+        engine: eng,
+        provider: document.getElementById('cfg-provider').value,
+        baseUrl: document.getElementById('cfg-baseurl').value.trim(),
+        apiKey: document.getElementById('cfg-key').value.trim() || undefined,
+        ...(eng === 'claude-code' ? { claudeModel: chosenModel } : { model: chosenModel }),
+      }
+      const res = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      const saved = await res.json()
+      document.getElementById('cfg-key').value = ''
+      await refreshStatus()
+      await loadModels(false)
+      await refreshCredits()
+      appendMsg('status', `Active engine: ${saved.engine} (${saved.engine === 'claude-code' ? (saved.claudeModel || 'default') : saved.model}) — session history stays shared.`)
+    }
+
+    async function refreshSessions() {
+      try {
+        const res = await fetch('/api/sessions')
+        const data = await res.json()
+        const list = data.sessions || []
+        document.getElementById('sess-count').textContent = String(list.length)
+        const el = document.getElementById('sessions-list')
+        el.innerHTML = list.length
+          ? list.map(s => `<div class="sess-item ${s.id === data.activeSessionId ? 'active' : ''}" onclick="switchSession('${s.id}')" title="${s.id}">${s.title}</div>`).join('')
+          : '<span style="color:var(--muted)">No saved sessions yet.</span>'
+      } catch {}
+    }
+
+    async function switchSession(id) {
+      const res = await fetch('/api/session/switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: id }),
+      })
+      const data = await res.json()
+      if (data.ok) {
+        activeSessionId = data.sessionId
+        renderHistory(data.records)
+        renderStats(data.stats)
+        refreshSessions()
+      }
+    }
+
+    async function loadHistory() {
+      try {
+        const res = await fetch('/api/session/history')
+        const data = await res.json()
+        if (data.ok) {
+          renderHistory(data.records)
+          renderStats(data.stats)
+        }
+      } catch {}
+    }
+
+    function renderNodes(nodes, depth = 0) {
+      let html = ''
+      for (const n of nodes) {
+        const pad = depth * 12
+        if (n.type === 'dir') {
+          html += `<div class="tree-item" style="padding-left:${pad}px;color:var(--accent)">📁 ${n.name}</div>`
+          if (n.children && n.children.length) html += renderNodes(n.children, depth + 1)
+        } else {
+          const esc = n.path.replaceAll("'", "\\'")
+          html += `<div class="tree-item" style="padding-left:${pad}px" onclick="previewFile('${esc}')">📄 ${n.name}</div>`
+        }
+      }
+      return html
+    }
+
+    async function refreshTree() {
+      try {
+        const res = await fetch('/api/files/tree')
+        const data = await res.json()
+        if (!data.ok) { treeEl.textContent = data.error || 'Error loading tree'; return }
+        const kb = (data.totalBytes / 1024).toFixed(1)
+        document.getElementById('ws-stats').textContent = `${data.fileCount} files (${kb} KB)`
+        treeEl.innerHTML = data.tree.length ? renderNodes(data.tree) : '<span style="color:var(--muted)">Workspace is empty. Upload a .zip or file.</span>'
+      } catch {
+        treeEl.textContent = 'Pod offline'
+      }
+    }
+
+    let editorDirty = false
+
+    function setEditorStatus(text, cls = '') {
+      const el = document.getElementById('editor-status')
+      el.textContent = text
+      el.className = 'pill' + (cls ? ' ' + cls : '')
+    }
+
+    async function previewFile(path) {
+      const res = await fetch('/api/files/read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_path: path, raw: true }),
+      })
+      const data = await res.json()
+      document.getElementById('editor-path').value = path
+      const ta = document.getElementById('editor-text')
+      if (data.isError) {
+        ta.value = ''
+        setEditorStatus(data.output || 'Read error', 'err')
+      } else {
+        ta.value = data.output ?? ''
+        editorDirty = false
+        setEditorStatus('Loaded', 'ok')
+      }
+      switchTab('preview', document.getElementById('tab-editor'))
+    }
+
+    async function reloadEditorFile() {
+      const path = document.getElementById('editor-path').value.trim()
+      if (!path) return
+      await previewFile(path)
+    }
+
+    async function saveEditorFile() {
+      const path = document.getElementById('editor-path').value.trim()
+      if (!path) { setEditorStatus('Enter file path', 'err'); return }
+      const content = document.getElementById('editor-text').value
+      setEditorStatus('Saving...')
+      const res = await fetch('/api/files/write', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_path: path, content }),
+      })
+      const data = await res.json()
+      if (data.isError || data.ok === false) {
+        setEditorStatus(data.output || data.error || 'Save failed', 'err')
+      } else {
+        editorDirty = false
+        setEditorStatus('Saved', 'ok')
+        refreshTree()
+      }
+    }
+
+    document.getElementById('editor-text').addEventListener('input', () => {
+      if (!editorDirty) {
+        editorDirty = true
+        setEditorStatus('Unsaved *', 'warn')
+      }
+    })
+    document.getElementById('editor-text').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        saveEditorFile()
+      } else if (e.key === 'Tab') {
+        e.preventDefault()
+        const ta = e.target
+        const start = ta.selectionStart
+        const end = ta.selectionEnd
+        ta.value = ta.value.slice(0, start) + '  ' + ta.value.slice(end)
+        ta.selectionStart = ta.selectionEnd = start + 2
+        editorDirty = true
+        setEditorStatus('Unsaved *', 'warn')
+      }
+    })
+
+    async function uploadZip(file) {
+      if (!file) return
+      const res = await fetch('/api/workspace/upload-zip', { method: 'POST', body: file })
+      const data = await res.json()
+      appendMsg('status', data.ok ? `Extracted ${data.extractedFiles} files (${(data.totalBytes / 1024).toFixed(1)} KB) into /workspace.` : `Upload failed: ${data.error}`)
+      refreshTree()
+    }
+
+    async function uploadSingleFile(file) {
+      if (!file) return
+      const res = await fetch(`/api/workspace/upload-file?path=${encodeURIComponent(file.name)}`, { method: 'POST', body: file })
+      const data = await res.json()
+      appendMsg('status', data.ok ? `Uploaded ${data.path} (${data.bytes} bytes).` : `Upload failed: ${data.error}`)
+      refreshTree()
+    }
+
+    function exportZip() {
+      window.location.href = '/api/workspace/export'
+    }
+
+    async function runShell() {
+      const input = document.getElementById('shell-cmd')
+      const cmd = input.value.trim()
+      if (!cmd) return
+      input.value = ''
+      const outEl = document.getElementById('shell-out')
+      outEl.textContent += `\n$ ${cmd}\n`
+      const res = await fetch('/api/exec', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd }),
+      })
+      const data = await res.json()
+      outEl.textContent += (data.output || '') + '\n'
+      outEl.scrollTop = outEl.scrollHeight
+      refreshTree()
+    }
+
+    async function refreshAll() {
+      await refreshStatus()
+      await Promise.all([loadModels(false), refreshTree(), refreshSessions(), refreshCredits()])
+    }
+
+    document.getElementById('prompt').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat() }
+    })
+    document.getElementById('shell-cmd').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); runShell() }
+    })
+
+    connectWs()
+    refreshAll().then(() => loadHistory())
+  </script>
+</body>
+</html>

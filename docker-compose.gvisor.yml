@@ -1,0 +1,7 @@
+# Overlay for OCI / Linux hosts with gVisor (runsc) installed:
+#   docker compose -f docker-compose.yml -f docker-compose.gvisor.yml up -d --build
+services:
+  pod-default:
+    runtime: runsc
+    environment:
+      ISOLATION_MODE: gvisor
