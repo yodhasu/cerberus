@@ -9,7 +9,7 @@ const require = createRequire(new URL('../pod-agent/package.json', import.meta.u
 const { unzipSync, zipSync, strFromU8, strToU8 } = require('fflate')
 
 const ROOT = resolve(import.meta.dirname, '..')
-const tmpRoot = await mkdtemp(join(tmpdir(), 'cloudworkspace-test-'))
+const tmpRoot = await mkdtemp(join(tmpdir(), 'project-cerberus-test-'))
 const workspaceRoot = join(tmpRoot, 'workspace')
 const harnessDataDir = join(tmpRoot, 'harness')
 const POD_PORT = 4201
@@ -118,7 +118,7 @@ try {
     body: JSON.stringify({
       file_path: 'hello.txt',
       old_string: 'local PC',
-      new_string: 'CloudWorkspace pod',
+      new_string: 'Project Cerberus pod',
     }),
   })
   const editData = await editRes.json()
@@ -128,7 +128,7 @@ try {
   assert.equal(expRes.ok, true)
   const expBuf = new Uint8Array(await expRes.arrayBuffer())
   const exported = unzipSync(expBuf)
-  assert.match(strFromU8(exported['hello.txt']), /Hello from CloudWorkspace pod!/)
+  assert.match(strFromU8(exported['hello.txt']), /Hello from Project Cerberus pod!/)
   assert.match(strFromU8(exported['notes/todo.md']), /Test cloud workspace/)
   console.log('✓ 5. Zip upload -> remote Edit -> Zip export verified')
 

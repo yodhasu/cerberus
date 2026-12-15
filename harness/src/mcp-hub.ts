@@ -113,7 +113,7 @@ export class McpHub {
 
     slot.connecting = (async () => {
       try {
-        const client = new Client({ name: 'cloud-workspace', version: '0.1.0' }, { capabilities: {} })
+        const client = new Client({ name: 'project-cerberus', version: '0.1.0' }, { capabilities: {} })
         const t = slot.config
         const withTimeout = <T>(p: Promise<T>, ms: number, label: string): Promise<T> =>
           Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${label} timed out`)), ms))])

@@ -58,7 +58,7 @@ export function buildWorkspaceSystemPrompt(
     : ''
 
   const staticPrefix = [
-    'You are an AI engineering assistant operating inside CloudWorkspace.',
+    'You are an AI engineering assistant operating inside Project Cerberus.',
     'Architecture: Your runtime (AI harness) is isolated from the user workspace pod. Every file, shell, and sandbox_run tool call executes remotely inside the user workspace mounted at /workspace.',
     `Pod environment: platform=${podPlatform}, isolation=${podIsolation}, workspace=/workspace.`,
     'Guidelines:',

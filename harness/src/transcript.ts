@@ -279,10 +279,10 @@ export class SharedTranscriptStore {
         kind === 'user'
           ? { role: 'user', content: text }
           : {
-              id: `msg_cloudws_${uuid.replace(/-/g, '')}`,
+              id: `msg_cerberus_${uuid.replace(/-/g, '')}`,
               type: 'message',
               role: 'assistant',
-              model: model || 'cloudworkspace-harness',
+              model: model || 'project-cerberus-harness',
               content: [{ type: 'text', text }],
               stop_reason: 'end_turn',
               stop_sequence: null,

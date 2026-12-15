@@ -162,7 +162,7 @@ export async function podSandboxRun(
 
   const root = resolve(workspaceRoot)
   const taskId = `sandbox-${randomUUID().slice(0, 8)}`
-  const runDir = join(root, '.cloudworkspace', 'runs', taskId)
+  const runDir = join(root, '.cerberus', 'runs', taskId)
   await mkdir(runDir, { recursive: true })
 
   const scriptPath = join(runDir, `script${extForLanguage(language)}`)
@@ -186,8 +186,8 @@ export async function podSandboxRun(
   delete childEnv.LLM_API_KEY
   childEnv.WORKSPACE_ROOT = root
   if (params.mcp_bridge_url && params.mcp_bridge_token) {
-    childEnv.CLOUDWS_MCP_URL = params.mcp_bridge_url
-    childEnv.CLOUDWS_MCP_TOKEN = params.mcp_bridge_token
+    childEnv.CERBERUS_MCP_URL = params.mcp_bridge_url
+    childEnv.CERBERUS_MCP_TOKEN = params.mcp_bridge_token
     // Also set WAIFUFY_MCP_* aliases for compatibility with existing scripts
     childEnv.WAIFUFY_MCP_URL = params.mcp_bridge_url
     childEnv.WAIFUFY_MCP_TOKEN = params.mcp_bridge_token

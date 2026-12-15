@@ -166,7 +166,7 @@ export function createMinimalTools(
       name: 'sandbox_run',
       aliases: ['script_run'],
       description:
-        'Write and run a script (js, ts, python, powershell, bash, rust, c) inside the isolated workspace pod. Defaults to run_in_background: true (waits ~2s; if still running, returns log file path for Read). If MCP is configured, CLOUDWS_MCP_URL + Bearer CLOUDWS_MCP_TOKEN are injected.',
+        'Write and run a script (js, ts, python, powershell, bash, rust, c) inside the isolated workspace pod. Defaults to run_in_background: true (waits ~2s; if still running, returns log file path for Read). If MCP is configured, CERBERUS_MCP_URL + Bearer CERBERUS_MCP_TOKEN are injected.',
       inputSchema: {
         type: 'object',
         properties: {

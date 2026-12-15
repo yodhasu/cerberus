@@ -314,7 +314,7 @@ const server = createServer(async (req, res) => {
       const zipBuf = await pod.exportZip()
       res.writeHead(200, {
         'Content-Type': 'application/zip',
-        'Content-Disposition': 'attachment; filename="cloud-workspace.zip"',
+        'Content-Disposition': 'attachment; filename="project-cerberus-workspace.zip"',
         'Content-Length': String(zipBuf.byteLength),
       })
       res.end(zipBuf)

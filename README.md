@@ -1,4 +1,4 @@
-# CloudWorkspace (v1 Prototype)
+# Project Cerberus (v1 Prototype)
 
 Persistent cloud workstation separating the **shared AI harness** (work-mode engine adapted from `waifufy-code`) from the **isolated user workspace pod**.
 
