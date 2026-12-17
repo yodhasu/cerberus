@@ -169,6 +169,7 @@ function parseUsageLimitsResponse(resp: SDKControlGetUsageResponse): SessionStat
 export class ClaudeStandbyPool {
   private readonly claudeCwd: string
   private readonly slots = new Map<BrainTier, StandbySlot>()
+  private readonly lastErrors = new Map<BrainTier, string>()
   private readonly configs = new Map<
     BrainTier,
     {
@@ -493,6 +494,7 @@ export class ClaudeStandbyPool {
       ],
     })
 
+    const stderrLines: string[] = []
     const stream = query({
       prompt: channel.iterable,
       options: {
@@ -509,6 +511,13 @@ export class ClaudeStandbyPool {
         allowDangerouslySkipPermissions: true,
         includePartialMessages: true,
         mcpServers: { workspace: workspaceServer },
+        stderr: (chunk: string) => {
+          const line = chunk.trim()
+          if (line) {
+            stderrLines.push(line)
+            if (stderrLines.length > 20) stderrLines.shift()
+          }
+        },
         abortController,
       },
     })
@@ -532,6 +541,7 @@ export class ClaudeStandbyPool {
       .initializationResult()
       .then(() => {
         slot.ready = true
+        this.lastErrors.delete(tier)
         if (this.onMcpStatuses) {
           void stream
             .mcpServerStatus()
@@ -543,7 +553,11 @@ export class ClaudeStandbyPool {
         }
       })
       .catch((e) => {
-        slot.failed = e instanceof Error ? e.message : String(e)
+        const base = e instanceof Error ? e.message : String(e)
+        const detail = stderrLines.length ? `${base} | stderr: ${stderrLines.slice(-4).join(' ; ')}` : base
+        slot.failed = detail
+        this.lastErrors.set(tier, detail)
+        console.error(`[claude-pool] ${tier} (${unit.model}) init failed:`, detail)
         if (this.slots.get(tier) === slot) {
           this.slots.delete(tier)
         }
@@ -738,17 +752,19 @@ export class ClaudeStandbyPool {
     return { ok: !reconnectErr, ...(reconnectErr ? { error: reconnectErr } : { status: 'connected' }) }
   }
 
-  status(): Record<string, { configured: boolean; ready: boolean; warming: boolean; model?: string; effort?: string }> {
-    const out: Record<string, { configured: boolean; ready: boolean; warming: boolean; model?: string; effort?: string }> = {}
+  status(): Record<string, { configured: boolean; ready: boolean; warming: boolean; model?: string; effort?: string; error?: string }> {
+    const out: Record<string, { configured: boolean; ready: boolean; warming: boolean; model?: string; effort?: string; error?: string }> = {}
     for (const tier of ['tier1', 'tier2', 'tier3'] as const) {
       const cfg = this.configs.get(tier)
       const slot = this.slots.get(tier)
+      const err = this.lastErrors.get(tier)
       out[tier] = {
         configured: Boolean(cfg && cfg.unit.backend === 'claude-sdk'),
         ready: Boolean(slot?.ready),
         warming: Boolean(slot && !slot.ready && !slot.failed),
         model: cfg?.unit.model,
         effort: cfg?.unit.reasoningEffort,
+        ...(err ? { error: err } : {}),
       }
     }
     return out
