@@ -8,14 +8,11 @@ sudo apt-get install -y ca-certificates curl gnupg apt-transport-https
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER" || true
 
-echo "[2/3] Installing gVisor (runsc) for user-space kernel isolation..."
-ARCH=$(uname -m)
-URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
-curl -fsSL "${URL}/runsc" -o /tmp/runsc
-curl -fsSL "${URL}/containerd-shim-runsc-v1" -o /tmp/containerd-shim-runsc-v1
-chmod a+rx /tmp/runsc /tmp/containerd-shim-runsc-v1
-sudo mv /tmp/runsc /tmp/containerd-shim-runsc-v1 /usr/local/bin/
-sudo /usr/local/bin/runsc install
+echo "[2/3] Installing gVisor (runsc) via official APT repo..."
+curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list > /dev/null
+sudo apt-get update && sudo apt-get install -y runsc
+sudo runsc install
 sudo systemctl restart docker
 
 echo "[3/3] Opening local iptables port 4100 (remember to also allow TCP 4100 in OCI VCN Security List, or use Tailscale)..."
