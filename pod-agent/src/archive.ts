@@ -3,8 +3,8 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { unzipSync, zipSync } from 'fflate'
 import { resolveConfinedPath } from './fs-ops.ts'
 
-const MAX_UPLOAD_FILES = 10_000
-const MAX_EXPORT_BYTES = 200 * 1024 * 1024 // 200 MB safety cap for v1
+const MAX_UPLOAD_FILES = Math.max(10_000, Number(process.env.MAX_UPLOAD_FILES || 100_000))
+const MAX_EXPORT_BYTES = 500 * 1024 * 1024 // 500 MB safety cap
 
 /**
  * Safely extracts a ZIP buffer into workspaceRoot (or an optional target subdir).
@@ -26,6 +26,7 @@ export async function extractZipToWorkspace(
 
   let extractedFiles = 0
   let totalBytes = 0
+  const createdDirs = new Set<string>()
 
   for (const rawName of names) {
     const clean = rawName.replaceAll('\\', '/').replace(/^\/+/, '')
@@ -34,7 +35,11 @@ export async function extractZipToWorkspace(
     }
     const dest = resolveConfinedPath(join(targetSubdir, clean), workspaceRoot)
     const data = entries[rawName]!
-    await mkdir(dirname(dest), { recursive: true })
+    const dir = dirname(dest)
+    if (!createdDirs.has(dir)) {
+      await mkdir(dir, { recursive: true })
+      createdDirs.add(dir)
+    }
     await writeFile(dest, data)
     extractedFiles++
     totalBytes += data.byteLength
