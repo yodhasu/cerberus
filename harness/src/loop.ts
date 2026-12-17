@@ -48,25 +48,48 @@ export function buildWorkspaceSystemPrompt(
   podPlatform: string,
   podIsolation: string,
   skills: PodSkill[] = [],
+  opts?: { podShell?: 'git-bash' | 'powershell' | 'bash'; projectContext?: string },
 ): SystemPromptParts {
-  const skillBlock = skills.length
+  const shell = opts?.podShell ?? (podPlatform === 'win32' ? 'powershell' : 'bash')
+  const shellLine =
+    shell === 'git-bash'
+      ? '- Bash runs inside Git Bash on Windows (POSIX syntax: `&&`, pipes, `grep`, `head`, `tail`, `awk`, `sed`, forward-slash paths; avoid PowerShell-only cmdlets).'
+      : '- Use Bash for quick commands, and sandbox_run for multi-step scripts or background tasks.'
+
+  const shownSkills = skills.slice(0, 120)
+  const maxDescLen = skills.length > 60 ? 130 : 180
+  const overflow =
+    skills.length > shownSkills.length
+      ? `\n(+${skills.length - shownSkills.length} more — call load_skill({ query: "keyword" }) to search all ${skills.length} skills.)`
+      : ''
+  const skillBlock = shownSkills.length
     ? [
         '',
-        'Available workspace skills (call load_skill(name) before following one):',
-        ...skills.map((s) => `- ${s.name}: ${s.description}`),
+        '<skills>',
+        'Available Claude Code skills & plugin commands (call load_skill({ name }) before following one, or load_skill({ query }) to search):',
+        ...shownSkills.map((s) => {
+          const desc = s.description.replace(/\s+/g, ' ').trim()
+          const shortDesc = desc.length > maxDescLen ? `${desc.slice(0, maxDescLen - 3)}...` : desc
+          return `- \`${s.name}\`${s.scope && s.scope !== 'workspace' ? ` [${s.scope}]` : ''}: ${shortDesc}`
+        }),
+        ...(overflow ? [overflow] : []),
+        '</skills>',
       ].join('\n')
     : ''
 
   const staticPrefix = [
     'You are an AI engineering assistant operating inside Project Cerberus.',
     'Architecture: Your runtime (AI harness) is isolated from the user workspace pod. Every file, shell, and sandbox_run tool call executes remotely inside the user workspace mounted at /workspace.',
-    `Pod environment: platform=${podPlatform}, isolation=${podIsolation}, workspace=/workspace.`,
+    `Pod environment: platform=${podPlatform}, shell=${shell}, isolation=${podIsolation}, workspace=/workspace.`,
     'Guidelines:',
     '- Always inspect files with Read/Glob/Grep before editing.',
     '- Use Edit for surgical changes and Write for new files.',
+    shellLine,
     '- Use Bash for quick commands, and sandbox_run for multi-step scripts or background tasks.',
     '- Use mcp_discover and mcp_run to interact with configured MCP servers.',
+    '- When a task matches an installed skill in <skills>, call load_skill({ name }) first and follow its instructions.',
     '- Keep responses concise, accurate, and grounded in actual tool output.',
+    opts?.projectContext?.trim() ? `\n${opts.projectContext.trim()}` : '',
     skillBlock,
   ]
     .filter(Boolean)

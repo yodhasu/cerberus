@@ -124,7 +124,7 @@ export class OpenAiChatAdapter implements ProviderAdapter {
       stream: true,
       ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
       ...(usesMaxCompletionTokens ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
-      ...(!isDeepSeek && effort && effort !== 'none' && effort !== 'auto' && profile.supportsEffort ? { reasoning_effort: effort } : {}),
+      ...(effort && effort !== 'none' && effort !== 'auto' && profile.supportsEffort ? { reasoning_effort: effort } : {}),
       ...(tools ? { tools } : {}),
     }
 

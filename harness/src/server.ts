@@ -1,18 +1,41 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer, type WebSocket } from 'ws'
+import { BrainCapabilityRegistry } from './capabilities.ts'
 import { getClaudeAuthStatus, startClaudeLogin } from './claude-auth.ts'
+import {
+  formatClaudeInstructionsBlock,
+  loadClaudeInstructions,
+  mergeSkillsWithClaudeCatalog,
+} from './claude-catalog.ts'
 import { runClaudeSdkTurn } from './claude-engine.ts'
+import { discoverClaudePlugins } from './claude-plugins.ts'
+import { ClaudeStandbyPool } from './claude-pool.ts'
 import { buildWorkspaceSystemPrompt, runAgentTurn, type HarnessConfig } from './loop.ts'
-import { McpHub } from './mcp-hub.ts'
+import { McpHub, type McpServerConfig } from './mcp-hub.ts'
 import { detectApiModels, detectClaudeSdkModels, probeProviderCredits } from './models.ts'
 import { WorkspaceClient, type PodHealth } from './pod-client.ts'
+import { generateProtocolWithModel, ProtocolStore, type ProtocolDef } from './protocols.ts'
 import { defaultBaseUrlFor, resolveApiKeyForProvider } from './providers/index.ts'
 import type { ProviderKind } from './providers/types.ts'
+import {
+  buildTierSystemPrompt,
+  createDefaultRelayConfig,
+  ensureOutputPersonaFile,
+  loadPersistedRelaySettings,
+  maskApiKey,
+  readOutputPersona,
+  resolveUnitApiKey,
+  savePersistedRelaySettings,
+  writeOutputPersona,
+  type RelayUnitId,
+} from './relay-config.ts'
+import { RelayLogStore } from './relay-log.ts'
+import { runRelayTurn } from './relay-loop.ts'
 import { createMinimalTools, ToolRegistry, type HarnessEvent, type SessionStats } from './tools.ts'
 import { SharedTranscriptStore } from './transcript.ts'
 
@@ -42,9 +65,38 @@ await mkdir(CLAUDE_CWD, { recursive: true })
 
 const pod = new WorkspaceClient(POD_URL, POD_TOKEN)
 const mcpHub = new McpHub(HARNESS_DATA_DIR)
+const capabilityRegistry = new BrainCapabilityRegistry()
 const transcript = new SharedTranscriptStore(HARNESS_DATA_DIR)
+const relayConfig = createDefaultRelayConfig(HARNESS_DATA_DIR)
+const relayLog = new RelayLogStore(HARNESS_DATA_DIR)
+const protocolStore = new ProtocolStore(HARNESS_DATA_DIR)
+let latestClaudeLimits: SessionStats['limits'] = {}
 
-type EngineMode = 'claude-code' | 'custom'
+const claudePool = new ClaudeStandbyPool(
+  CLAUDE_CWD,
+  (tier, statuses) => {
+    const connectedShared = new Set(
+      mcpHub
+        .listConfigured()
+        .filter((s) => s.status === 'connected')
+        .map((s) => s.name.toLowerCase()),
+    )
+    capabilityRegistry.updateFromClaudeSdk(tier, statuses, connectedShared)
+  },
+  (limits) => {
+    latestClaudeLimits = { ...latestClaudeLimits, ...limits }
+    const active = statsBySession.get(sessionId)
+    if (active) {
+      active.limits = { ...active.limits, ...latestClaudeLimits }
+      broadcast({ t: 'stats', stats: active })
+      void saveStats(sessionId)
+    }
+  },
+)
+await ensureOutputPersonaFile(relayConfig.personaFile)
+const persistedRelay = await loadPersistedRelaySettings(HARNESS_DATA_DIR, relayConfig)
+
+type EngineMode = 'claude-code' | 'custom' | 'relay'
 
 function freshStats(): SessionStats {
   return {
@@ -54,13 +106,20 @@ function freshStats(): SessionStats {
     cacheWrite: 0,
     cacheHitPct: 0,
     costUsd: 0,
+    apiCostUsd: 0,
+    claudeSubCostUsd: 0,
     turns: 0,
     apiMs: 0,
-    limits: {},
+    limits: { ...latestClaudeLimits },
   }
 }
 
-let engine: EngineMode = process.env.HARNESS_ENGINE === 'custom' ? 'custom' : 'claude-code'
+let engine: EngineMode =
+  process.env.HARNESS_ENGINE === 'custom'
+    ? 'custom'
+    : process.env.HARNESS_ENGINE === 'relay'
+      ? 'relay'
+      : persistedRelay.engine ?? 'claude-code'
 // Separate model selections so switching engines never sends e.g. deepseek-flash to Claude SDK
 let claudeModel: string = process.env.CLAUDE_MODEL || ''
 let config: HarnessConfig = {
@@ -83,18 +142,305 @@ if (existsSync(STATE_FILE)) {
 }
 await writeFile(STATE_FILE, JSON.stringify({ sessionId }), 'utf8')
 
+const STATS_DIR = join(HARNESS_DATA_DIR, 'stats')
+await mkdir(STATS_DIR, { recursive: true })
 const statsBySession = new Map<string, SessionStats>()
+
+function statsFilePath(sid: string): string {
+  return join(STATS_DIR, `${sid}.json`)
+}
+
 function getStats(sid: string): SessionStats {
   let s = statsBySession.get(sid)
   if (!s) {
-    s = freshStats()
+    const file = statsFilePath(sid)
+    let raw: Partial<SessionStats> = {}
+    if (existsSync(file)) {
+      try {
+        raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<SessionStats>
+      } catch {
+        raw = {}
+      }
+    }
+    s = { ...freshStats(), ...raw }
+    // Backfill apiCostUsd / claudeSubCostUsd for legacy sessions that predate split tracking
+    if (
+      typeof raw.apiCostUsd !== 'number' ||
+      typeof raw.claudeSubCostUsd !== 'number' ||
+      ((s.apiCostUsd ?? 0) === 0 && (s.claudeSubCostUsd ?? 0) === 0 && (s.costUsd || 0) > 0)
+    ) {
+      const logFile = join(HARNESS_DATA_DIR, 'relay-logs', `${sid}.jsonl`)
+      let apiSum = 0
+      let subSum = 0
+      if (existsSync(logFile)) {
+        try {
+          for (const line of readFileSync(logFile, 'utf8').split(/\r?\n/)) {
+            if (!line.trim()) continue
+            const row = JSON.parse(line) as { kind?: string; tier?: string; costUsd?: number }
+            if (row.kind === 'unit_done' && typeof row.costUsd === 'number') {
+              const tierKey = row.tier === 'tier1' || row.tier === 'tier2' || row.tier === 'tier3' ? row.tier : undefined
+              const isClaudeSub = tierKey ? relayConfig.units[tierKey].backend === 'claude-sdk' : false
+              if (isClaudeSub) subSum += row.costUsd
+              else apiSum += row.costUsd
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const residual = Math.max(0, (s.costUsd || 0) - (apiSum + subSum))
+      s.apiCostUsd = apiSum + residual
+      s.claudeSubCostUsd = subSum
+    }
     statsBySession.set(sid, s)
+  }
+  if (Object.keys(latestClaudeLimits).length > 0) {
+    s.limits = { ...s.limits, ...latestClaudeLimits }
   }
   return s
 }
 
+async function saveStats(sid: string): Promise<void> {
+  const s = statsBySession.get(sid)
+  if (!s) return
+  await writeFile(statsFilePath(sid), JSON.stringify(s, null, 2), 'utf8').catch(() => {})
+}
+
 let activeAbort: AbortController | null = null
 let running = false
+
+type BootLogLevel = 'info' | 'ok' | 'warn' | 'err'
+type BootCheckStatus = 'pending' | 'running' | 'ok' | 'warn' | 'err'
+
+type BootLogLine = {
+  seq: number
+  ts: string
+  tag: string
+  level: BootLogLevel
+  message: string
+}
+
+type BootCheckItem = {
+  id: 'pod' | 'workspace' | 'skills' | 'auth' | 'standby' | 'mcp'
+  label: string
+  status: BootCheckStatus
+  detail: string
+}
+
+const bootState: {
+  bootId: string
+  startedAt: number
+  finishedAt?: number
+  ready: boolean
+  allGreen: boolean
+  checks: BootCheckItem[]
+  logs: BootLogLine[]
+} = {
+  bootId: randomUUID(),
+  startedAt: Date.now(),
+  ready: false,
+  allGreen: false,
+  checks: [
+    { id: 'pod', label: 'POD AGENT', status: 'pending', detail: 'Waiting...' },
+    { id: 'workspace', label: 'WORKSPACE', status: 'pending', detail: 'Waiting...' },
+    { id: 'skills', label: 'SKILLS', status: 'pending', detail: 'Waiting...' },
+    { id: 'auth', label: 'AUTH & KEYS', status: 'pending', detail: 'Waiting...' },
+    { id: 'standby', label: 'CLAUDE POOL', status: 'pending', detail: 'Waiting...' },
+    { id: 'mcp', label: 'MCP HUB', status: 'pending', detail: 'Waiting...' },
+  ],
+  logs: [],
+}
+
+function bootStamp(): string {
+  const d = new Date()
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const ss = String(d.getSeconds()).padStart(2, '0')
+  const ms = String(d.getMilliseconds()).padStart(3, '0')
+  return `${hh}:${mm}:${ss}.${ms}`
+}
+
+function pushBootLog(tag: string, level: BootLogLevel, message: string): void {
+  bootState.logs.push({
+    seq: bootState.logs.length + 1,
+    ts: bootStamp(),
+    tag,
+    level,
+    message,
+  })
+  if (bootState.logs.length > 200) bootState.logs.shift()
+  broadcast({ t: 'boot_update', boot: bootState })
+}
+
+function setBootCheck(id: BootCheckItem['id'], status: BootCheckStatus, detail: string): void {
+  const item = bootState.checks.find((c) => c.id === id)
+  if (item) {
+    item.status = status
+    item.detail = detail
+  }
+  broadcast({ t: 'boot_update', boot: bootState })
+}
+
+async function runStartupSystemCheck(): Promise<void> {
+  bootState.ready = false
+  bootState.allGreen = false
+  bootState.finishedAt = undefined
+  bootState.logs = []
+  for (const c of bootState.checks) {
+    c.status = 'pending'
+    c.detail = 'Waiting...'
+  }
+
+  pushBootLog('KERNEL', 'info', `CERBERUS SYSTEM v0.2.0 // HARNESS CONTROL PLANE (engine=${engine}, sid=${sessionId.slice(0, 8)})`)
+  pushBootLog('NET', 'ok', `Control plane bound to http://${HOST}:${PORT} · pod target ${POD_URL}`)
+
+  // 1. POD AGENT CHECK
+  setBootCheck('pod', 'running', `Connecting to ${POD_URL}...`)
+  pushBootLog('POD', 'info', `Handshaking with isolated workspace pod at ${POD_URL}...`)
+  let health: PodHealth | null = null
+  for (let i = 0; i < 20; i++) {
+    health = await getPodHealthSafe()
+    if (health) break
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  if (!health) {
+    setBootCheck('pod', 'err', 'Pod unreachable')
+    pushBootLog('POD', 'err', `FATAL: Cannot reach pod-agent at ${POD_URL}`)
+    bootState.ready = true
+    bootState.allGreen = false
+    bootState.finishedAt = Date.now()
+    broadcast({ t: 'boot_update', boot: bootState })
+    return
+  }
+  setBootCheck('pod', 'ok', `${health.platform}/${health.arch} · ${health.isolationMode}`)
+  pushBootLog('POD', 'ok', `Pod online (id=${health.podId}, os=${health.platform}/${health.arch}, mode=${health.isolationMode})`)
+
+  // 2. WORKSPACE MOUNT & TREE INDEX
+  setBootCheck('workspace', 'running', 'Mounting workspace...')
+  await syncSavedLocalWorkspace()
+  health = (await getPodHealthSafe()) ?? health
+  syncMcpContext(health)
+  const treeRes = await pod.tree().catch(() => null)
+  const fileCount = treeRes?.fileCount ?? 0
+  setBootCheck('workspace', 'ok', `${fileCount} files`)
+  pushBootLog('FS', 'ok', `Workspace mounted: ${health.workspaceRoot} (${fileCount.toLocaleString()} files indexed)`)
+
+  // 3. SKILLS DISCOVERY
+  setBootCheck('skills', 'running', 'Scanning skill trees...')
+  pushBootLog('SKILLS', 'info', 'Scanning workspace root, nested repo skills, and user global skills...')
+  const skills = await pod.skills().catch(() => [])
+  const wsSkills = skills.filter((s) => s.scope === 'workspace').length
+  const glSkills = skills.length - wsSkills
+  setBootCheck('skills', 'ok', `${skills.length} skills`)
+  pushBootLog('SKILLS', 'ok', `Indexed ${skills.length} skills (${wsSkills} workspace/nested, ${glSkills} global)`)
+
+  // 4. AUTH & ENGINE CREDENTIALS
+  setBootCheck('auth', 'running', 'Verifying credentials...')
+  pushBootLog('AUTH', 'info', 'Verifying Claude CLI OAuth and provider API credentials...')
+  const claudeAuth = await getClaudeAuthStatus()
+  const tier2Key = Boolean(resolveUnitApiKey(relayConfig.units.tier2))
+  const outKey = Boolean(resolveUnitApiKey(relayConfig.units.output))
+  if (claudeAuth.loggedIn) {
+    pushBootLog('AUTH', 'ok', `Claude OAuth verified (${claudeAuth.email || 'signed in'}, plan=${claudeAuth.subscription || 'active'})`)
+  } else {
+    pushBootLog('AUTH', 'warn', `Claude CLI not logged in (${claudeAuth.error || 'run claude auth login'})`)
+  }
+  pushBootLog(
+    'AUTH',
+    tier2Key ? 'ok' : 'warn',
+    `CERBERUS-2 (${relayConfig.units.tier2.model}): ${tier2Key ? 'API key present' : 'API key missing'}`,
+  )
+  pushBootLog(
+    'AUTH',
+    outKey ? 'ok' : 'warn',
+    `OUTPUT UNIT (${relayConfig.units.output.model}): ${outKey ? 'API key present' : 'fallback mode (no key)'}`,
+  )
+  setBootCheck('auth', claudeAuth.loggedIn && tier2Key ? 'ok' : 'warn', claudeAuth.loggedIn ? 'Verified' : 'Partial')
+
+  // 5 & 6. CLAUDE STANDBY POOL + SHARED MCP AUTO-CONNECT IN PARALLEL
+  const standbyTask = (async () => {
+    if (engine !== 'relay' || !relayConfig.prewarmClaudePool) {
+      setBootCheck('standby', 'ok', 'On-demand')
+      pushBootLog('POOL', 'info', 'Claude standby prewarm disabled (on-demand spawn mode)')
+      return
+    }
+    setBootCheck('standby', 'running', 'Pre-warming slots...')
+    pushBootLog('POOL', 'info', 'Booting stateless Claude standby slots (CERBERUS-1, CERBERUS-3)...')
+    await prewarmRelayStandbys()
+    await claudePool.waitAllReady(15_000)
+    await claudePool.probeMcpStatuses()
+    const limits = await claudePool.queryUsageLimits(true)
+    const poolSt = claudePool.status()
+    const readyCnt = Object.values(poolSt).filter((p) => p.ready).length
+    const cfgCnt = Object.values(poolSt).filter((p) => p.configured).length
+    const connectors = capabilityRegistry.listEngineConnectors(relayConfig)
+    const connReady = connectors.filter((c) => c.status === 'connected').length
+    const connAuth = connectors.filter((c) => c.status === 'needs-auth').length
+    const quotaText = limits.fiveHour || limits.weekly
+      ? ` · quotas 5h=${limits.fiveHour?.pct ?? '—'}% 7d=${limits.weekly?.pct ?? '—'}%`
+      : ''
+    setBootCheck('standby', readyCnt === cfgCnt ? 'ok' : 'warn', `${readyCnt}/${cfgCnt} ready`)
+    pushBootLog(
+      'POOL',
+      readyCnt > 0 ? 'ok' : 'warn',
+      `Standby pool ${readyCnt}/${cfgCnt} ready${quotaText} · ${connectors.length} engine connectors (${connReady} connected, ${connAuth} needs-auth)`,
+    )
+  })()
+
+  const mcpTask = (async () => {
+    const configured = mcpHub.listConfigured()
+    if (!configured.length || process.env.CERBERUS_AUTO_CONNECT_MCP === '0') {
+      setBootCheck('mcp', 'ok', configured.length ? `${configured.length} deferred` : '0 configured')
+      pushBootLog('MCP', 'info', configured.length ? `${configured.length} MCP servers configured (auto-connect skipped)` : 'No shared MCP servers configured')
+      return
+    }
+    setBootCheck('mcp', 'running', `Connecting ${configured.length} servers...`)
+    pushBootLog('MCP', 'info', `Auto-connecting ${configured.length} shared MCP servers in parallel...`)
+    await Promise.allSettled(
+      configured
+        .filter((s) => !s.disabled)
+        .map(async (s) => {
+          try {
+            const slot = await mcpHub.ensureConnected(s.name)
+            pushBootLog('MCP', 'ok', `+ ${s.name} connected (${slot.tools.length} tools)`)
+          } catch (e) {
+            const latest = mcpHub.listConfigured().find((x) => x.name === s.name)
+            const msg = e instanceof Error ? e.message : String(e)
+            if (latest?.status === 'needs-auth') {
+              pushBootLog('MCP', 'warn', `~ ${s.name} needs-auth (${msg.slice(0, 90)})`)
+            } else {
+              pushBootLog('MCP', 'warn', `! ${s.name} failed (${msg.slice(0, 90)})`)
+            }
+          }
+        }),
+    )
+    const after = mcpHub.listConfigured()
+    const okCnt = after.filter((s) => s.status === 'connected').length
+    const authCnt = after.filter((s) => s.status === 'needs-auth').length
+    const failCnt = after.filter((s) => s.status === 'failed').length
+    setBootCheck('mcp', failCnt === 0 && authCnt === 0 ? 'ok' : 'warn', `${okCnt}/${after.length} online`)
+    pushBootLog(
+      'MCP',
+      okCnt > 0 || after.length === 0 ? 'ok' : 'warn',
+      `MCP hub synced: ${okCnt} connected, ${authCnt} needs-auth, ${failCnt} failed`,
+    )
+  })()
+
+  await Promise.allSettled([standbyTask, mcpTask])
+
+  const hasFatal = bootState.checks.some((c) => c.status === 'err')
+  bootState.allGreen = !hasFatal
+  bootState.ready = true
+  bootState.finishedAt = Date.now()
+  const elapsed = ((bootState.finishedAt - bootState.startedAt) / 1000).toFixed(2)
+  pushBootLog(
+    'SYS',
+    hasFatal ? 'err' : 'ok',
+    hasFatal
+      ? `BOOT COMPLETED WITH ERRORS (${elapsed}s)`
+      : `ALL CORE SUBSYSTEMS ONLINE (${elapsed}s) — LAUNCHING CERBERUS CONSOLE`,
+  )
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -121,15 +467,127 @@ async function getPodHealthSafe(): Promise<PodHealth | null> {
   }
 }
 
+function syncMcpContext(health: PodHealth | null): void {
+  if (!health) return
+  mcpHub.setWorkspaceContext({
+    workspaceRoot: health.workspaceRoot,
+    includeUserMcp: health.isolationMode === 'local-process',
+  })
+}
+
+async function syncSavedLocalWorkspace(): Promise<void> {
+  for (let i = 0; i < 15; i++) {
+    const health = await getPodHealthSafe()
+    if (health) {
+      if (relayConfig.localWorkspacePath && health.allowWorkspaceSwitch) {
+        try {
+          const res = await pod.selectWorkspace({ path: relayConfig.localWorkspacePath })
+          if (res.ok) {
+            console.log(`[harness] restored local workspace -> ${res.workspaceRoot}`)
+            mcpHub.setWorkspaceContext({
+              workspaceRoot: res.workspaceRoot,
+              includeUserMcp: health.isolationMode === 'local-process',
+            })
+            return
+          }
+        } catch (e) {
+          console.warn(`[harness] could not restore local workspace "${relayConfig.localWorkspacePath}":`, e instanceof Error ? e.message : e)
+        }
+      }
+      syncMcpContext(health)
+      return
+    }
+    await new Promise((r) => setTimeout(r, 250))
+  }
+}
+
+async function getMergedSkills(health: PodHealth | null) {
+  const podSkills = await pod.skills().catch(() => [])
+  const localRoot = health?.isolationMode === 'local-process' ? health.workspaceRoot : undefined
+  return mergeSkillsWithClaudeCatalog(podSkills, {
+    workspaceRoot: localRoot,
+    includeUserGlobal: health ? health.isolationMode === 'local-process' : true,
+  })
+}
+
+async function getProjectContext(health: PodHealth | null): Promise<string> {
+  const isLocal = health?.isolationMode === 'local-process'
+  const localRoot = isLocal ? health?.workspaceRoot : undefined
+  const files = loadClaudeInstructions(localRoot, true)
+  if (!isLocal && health) {
+    // In docker/gvisor mode /workspace lives only in pod-agent; fetch top-level instruction files over HTTP
+    for (const name of ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md']) {
+      try {
+        const res = await pod.readFile({ file_path: name, raw: true })
+        if (!res.isError && res.output?.trim()) {
+          files.push({ path: `/workspace/${name}`, content: res.output.trim().slice(0, 16_000) })
+        }
+      } catch {
+        // file not present in workspace
+      }
+    }
+  }
+  return formatClaudeInstructionsBlock(files)
+}
+
+async function prewarmRelayStandbys(): Promise<void> {
+  if (!relayConfig.prewarmClaudePool) return
+  const health = await getPodHealthSafe()
+  const [skills, projectContext] = await Promise.all([getMergedSkills(health), getProjectContext(health)])
+  syncMcpContext(health)
+  const platform = health?.platform ?? process.platform
+  const podShell = health?.shell
+  const isolation = health?.isolationMode ?? 'pod'
+  const workspaceCwd = health?.isolationMode === 'local-process' ? health.workspaceRoot : undefined
+  const mcpNames = mcpHub.getConfiguredNames()
+  const warmPromises: Promise<void>[] = []
+  for (const tier of ['tier1', 'tier2', 'tier3'] as const) {
+    const unit = relayConfig.units[tier]
+    if (unit.backend !== 'claude-sdk') continue
+    const sysPrompt = buildTierSystemPrompt(tier, platform, isolation, skills, unit.customPolicy, mcpNames, {
+      podShell,
+      nativeClaudeSkills: Boolean(workspaceCwd),
+      projectContext: workspaceCwd ? undefined : projectContext,
+    })
+    claudePool.configureTier(tier, unit, sysPrompt, platform, { podShell, workspaceCwd })
+    warmPromises.push(claudePool.warmTier(tier))
+  }
+  await Promise.allSettled(warmPromises)
+}
+
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+}
+
+async function tryServePublicStatic(reqPath: string, res: ServerResponse): Promise<boolean> {
+  const cleanRel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '')
+  if (cleanRel.startsWith('api/') || cleanRel.startsWith('internal/') || cleanRel === 'ws') return false
+  const full = resolve(PUBLIC_DIR, cleanRel)
+  if (!full.startsWith(PUBLIC_DIR) || !existsSync(full)) return false
+  const mime = STATIC_MIME[extname(full).toLowerCase()] || 'application/octet-stream'
+  const buf = await readFile(full)
+  res.writeHead(200, { 'Content-Type': mime, 'Content-Length': String(buf.byteLength) })
+  res.end(buf)
+  return true
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
     const path = url.pathname
 
-    if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-      const html = await readFile(join(PUBLIC_DIR, 'index.html'), 'utf8')
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-      res.end(html)
+    if (req.method === 'GET' && (await tryServePublicStatic(path, res))) {
       return
     }
 
@@ -155,13 +613,23 @@ const server = createServer(async (req, res) => {
       return sendJson(res, result.ok ? 200 : 500, result)
     }
 
+    if (req.method === 'GET' && path === '/api/boot') {
+      return sendJson(res, 200, { ok: true, boot: bootState })
+    }
+
+    if (req.method === 'POST' && path === '/api/boot/recheck') {
+      void runStartupSystemCheck()
+      return sendJson(res, 200, { ok: true, boot: bootState })
+    }
+
     if (req.method === 'GET' && path === '/api/status') {
-      const [podHealth, claudeAuth, records, skills] = await Promise.all([
+      const [podHealth, claudeAuth, records] = await Promise.all([
         getPodHealthSafe(),
         getClaudeAuthStatus(),
         transcript.read(sessionId),
-        pod.skills().catch(() => []),
       ])
+      const skills = await getMergedSkills(podHealth)
+      syncMcpContext(podHealth)
       const hasApiKey = Boolean(config.apiKey || resolveApiKeyForProvider(config.provider))
       return sendJson(res, 200, {
         ok: true,
@@ -179,6 +647,29 @@ const server = createServer(async (req, res) => {
           recordCount: records.length,
           skillsCount: skills.length,
           mcpServers: mcpHub.listConfigured(),
+          engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+        },
+        relay: {
+          maxHandoversPerTurn: relayConfig.maxHandoversPerTurn,
+          personaFile: relayConfig.personaFile,
+          prewarmClaudePool: relayConfig.prewarmClaudePool,
+          pool: claudePool.status(),
+          units: Object.fromEntries(
+            Object.entries(relayConfig.units).map(([id, u]) => [
+              id,
+              {
+                id: u.id,
+                label: u.label,
+                backend: u.backend,
+                provider: u.provider,
+                model: u.model,
+                baseUrl: u.baseUrl,
+                reasoningEffort: u.reasoningEffort,
+                maxSteps: u.maxSteps,
+                hasApiKey: u.backend === 'claude-sdk' ? true : Boolean(resolveUnitApiKey(u)),
+              },
+            ]),
+          ),
         },
         pod: podHealth ? { connected: true, url: POD_URL, ...podHealth } : { connected: false, url: POD_URL },
       })
@@ -202,14 +693,29 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 200, { ...result, engine: 'custom', provider: targetProvider, activeModel: config.model })
     }
 
-    // Probe provider credit balance (OpenRouter / DeepSeek) + Claude plan limits
+    // Probe provider credit balance (OpenRouter / DeepSeek) + live Claude subscription quotas
     if (req.method === 'GET' && path === '/api/credits') {
-      const credits = await probeProviderCredits({
-        provider: config.provider,
-        baseUrl: config.baseUrl,
-        apiKey: config.apiKey,
-      })
-      return sendJson(res, 200, { ok: true, credits, limits: getStats(sessionId).limits })
+      const creditTarget =
+        engine === 'relay' && relayConfig.units.tier2.backend === 'provider-api'
+          ? {
+              provider: relayConfig.units.tier2.provider ?? 'openai-chat',
+              baseUrl: relayConfig.units.tier2.baseUrl,
+              apiKey: resolveUnitApiKey(relayConfig.units.tier2),
+            }
+          : {
+              provider: config.provider,
+              baseUrl: config.baseUrl,
+              apiKey: config.apiKey,
+            }
+      const [credits, liveLimits] = await Promise.all([
+        probeProviderCredits(creditTarget),
+        claudePool.queryUsageLimits(false),
+      ])
+      if (Object.keys(liveLimits).length > 0) {
+        latestClaudeLimits = { ...latestClaudeLimits, ...liveLimits }
+      }
+      const curStats = getStats(sessionId)
+      return sendJson(res, 200, { ok: true, credits, limits: curStats.limits })
     }
 
     if (req.method === 'GET' && path === '/api/session/history') {
@@ -247,8 +753,10 @@ const server = createServer(async (req, res) => {
         engine?: EngineMode
         claudeModel?: string
       }
-      if (body.engine === 'claude-code' || body.engine === 'custom') {
+      if (body.engine === 'claude-code' || body.engine === 'custom' || body.engine === 'relay') {
         engine = body.engine
+        await savePersistedRelaySettings(HARNESS_DATA_DIR, relayConfig, engine)
+        if (engine === 'relay') void prewarmRelayStandbys()
       }
       if (typeof body.claudeModel === 'string') {
         claudeModel = body.claudeModel.trim()
@@ -273,6 +781,315 @@ const server = createServer(async (req, res) => {
         baseUrl: config.baseUrl || defaultBaseUrlFor(config.provider),
         hasApiKey: Boolean(config.apiKey || resolveApiKeyForProvider(config.provider)),
       })
+    }
+
+    if (req.method === 'GET' && path === '/api/relay/log') {
+      const sid = url.searchParams.get('sessionId') || sessionId
+      const entries = await relayLog.read(sid)
+      return sendJson(res, 200, { ok: true, sessionId: sid, file: relayLog.filePath(sid), entries })
+    }
+
+    if (req.method === 'GET' && path === '/api/relay/settings') {
+      const persona = await readOutputPersona(relayConfig.personaFile)
+      return sendJson(res, 200, {
+        ok: true,
+        engine,
+        maxHandoversPerTurn: relayConfig.maxHandoversPerTurn,
+        prewarmClaudePool: relayConfig.prewarmClaudePool,
+        personaFile: relayConfig.personaFile,
+        persona,
+        pool: claudePool.status(),
+        units: Object.fromEntries(
+          Object.entries(relayConfig.units).map(([id, u]) => {
+            const resolvedKey = resolveUnitApiKey(u)
+            return [
+              id,
+              {
+                id: u.id,
+                label: u.label,
+                backend: u.backend,
+                provider: u.provider ?? 'openai-chat',
+                model: u.model,
+                baseUrl: u.baseUrl ?? '',
+                reasoningEffort: u.reasoningEffort ?? 'medium',
+                maxSteps: u.maxSteps,
+                customPolicy: u.customPolicy ?? '',
+                customCapabilities: u.customCapabilities ?? '',
+                hasApiKey: u.backend === 'claude-sdk' ? true : Boolean(resolvedKey),
+                apiKeyPreview: u.backend === 'claude-sdk' ? 'Claude Subscription' : maskApiKey(resolvedKey),
+                apiKeySource: u.backend === 'claude-sdk' ? 'claude-sdk' : u.apiKey ? 'settings' : resolvedKey ? 'env' : 'none',
+              },
+            ]
+          }),
+        ),
+      })
+    }
+
+    if (req.method === 'POST' && (path === '/api/relay/settings' || path === '/api/relay/config')) {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as {
+        engine?: EngineMode
+        maxHandoversPerTurn?: number
+        prewarmClaudePool?: boolean
+        persona?: string
+        units?: Partial<
+          Record<
+            RelayUnitId,
+            {
+              backend?: 'claude-sdk' | 'provider-api'
+              provider?: ProviderKind
+              model?: string
+              reasoningEffort?: string
+              baseUrl?: string
+              apiKey?: string
+              clearApiKey?: boolean
+              maxSteps?: number
+              customPolicy?: string
+              customCapabilities?: string
+            }
+          >
+        >
+      }
+      if (body.engine === 'claude-code' || body.engine === 'custom' || body.engine === 'relay') {
+        engine = body.engine
+      }
+      if (typeof body.maxHandoversPerTurn === 'number' && body.maxHandoversPerTurn >= 0) {
+        relayConfig.maxHandoversPerTurn = body.maxHandoversPerTurn === 0 ? 0 : Math.min(200, Math.round(body.maxHandoversPerTurn))
+      }
+      if (typeof body.prewarmClaudePool === 'boolean') {
+        relayConfig.prewarmClaudePool = body.prewarmClaudePool
+      }
+      if (body.units && typeof body.units === 'object') {
+        for (const id of ['tier1', 'tier2', 'tier3', 'output'] as const) {
+          const patch = body.units[id]
+          if (!patch) continue
+          const target = relayConfig.units[id]
+          if (patch.backend === 'claude-sdk' || patch.backend === 'provider-api') {
+            target.backend = patch.backend
+          }
+          if (patch.provider) target.provider = patch.provider
+          if (typeof patch.model === 'string' && patch.model.trim()) target.model = patch.model.trim()
+          if (typeof patch.reasoningEffort === 'string' && patch.reasoningEffort.trim()) {
+            target.reasoningEffort = patch.reasoningEffort.trim() as typeof target.reasoningEffort
+          }
+          if (typeof patch.baseUrl === 'string') target.baseUrl = patch.baseUrl.trim() || undefined
+          if (patch.clearApiKey === true) {
+            target.apiKey = undefined
+          } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
+            target.apiKey = patch.apiKey.trim()
+          }
+          if (typeof patch.maxSteps === 'number' && patch.maxSteps >= 1) target.maxSteps = Math.round(patch.maxSteps)
+          if (typeof patch.customPolicy === 'string') target.customPolicy = patch.customPolicy.trim() || undefined
+          if (typeof patch.customCapabilities === 'string') target.customCapabilities = patch.customCapabilities.trim() || undefined
+        }
+      }
+      if (typeof body.persona === 'string') {
+        await writeOutputPersona(relayConfig.personaFile, body.persona)
+      }
+      await savePersistedRelaySettings(HARNESS_DATA_DIR, relayConfig, engine)
+      syncMcpContext(await getPodHealthSafe())
+      if (engine === 'relay') void prewarmRelayStandbys()
+      return sendJson(res, 200, {
+        ok: true,
+        engine,
+        maxHandoversPerTurn: relayConfig.maxHandoversPerTurn,
+        prewarmClaudePool: relayConfig.prewarmClaudePool,
+        personaFile: relayConfig.personaFile,
+        pool: claudePool.status(),
+      })
+    }
+
+    if (req.method === 'POST' && path === '/api/relay/prewarm') {
+      await prewarmRelayStandbys()
+      return sendJson(res, 200, { ok: true, pool: claudePool.status() })
+    }
+
+    if (req.method === 'GET' && path === '/api/workspace/config') {
+      const wsCfg = await pod.workspaceConfig()
+      return sendJson(res, 200, {
+        ...wsCfg,
+        recentWorkspaces: relayConfig.recentWorkspaces,
+      })
+    }
+
+    if (req.method === 'POST' && path === '/api/workspace/select') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as { path?: string; reset?: boolean }
+      const result = await pod.selectWorkspace(body)
+      if (!result.ok) {
+        return sendJson(res, 400, result)
+      }
+      if (body.reset || result.isDefault) {
+        relayConfig.localWorkspacePath = undefined
+      } else if (result.workspaceRoot) {
+        relayConfig.localWorkspacePath = result.workspaceRoot
+        relayConfig.recentWorkspaces = [
+          result.workspaceRoot,
+          ...relayConfig.recentWorkspaces.filter((p) => p.toLowerCase() !== result.workspaceRoot!.toLowerCase()),
+        ].slice(0, 8)
+      }
+      await savePersistedRelaySettings(HARNESS_DATA_DIR, relayConfig, engine)
+      syncMcpContext(await getPodHealthSafe())
+      if (engine === 'relay') void prewarmRelayStandbys()
+      return sendJson(res, 200, {
+        ...result,
+        recentWorkspaces: relayConfig.recentWorkspaces,
+      })
+    }
+
+    if (req.method === 'POST' && path === '/api/workspace/browse') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as { dir?: string }
+      return sendJson(res, 200, await pod.browseDirs(body.dir))
+    }
+
+    if (req.method === 'GET' && path === '/api/files/raw') {
+      const relPath = url.searchParams.get('path') || ''
+      if (!relPath) return sendJson(res, 400, { ok: false, error: 'Missing ?path= query param' })
+      const raw = await pod.readRaw(relPath)
+      res.writeHead(raw.status, {
+        'Content-Type': raw.contentType,
+        'Content-Length': String(raw.body.byteLength),
+        ...(raw.disposition ? { 'Content-Disposition': raw.disposition } : {}),
+      })
+      res.end(raw.body)
+      return
+    }
+
+    if (req.method === 'GET' && path === '/api/skills') {
+      const health = await getPodHealthSafe()
+      const skills = await getMergedSkills(health)
+      return sendJson(res, 200, { ok: true, skills })
+    }
+
+    if (req.method === 'GET' && path === '/api/plugins') {
+      const plugins = discoverClaudePlugins()
+      return sendJson(res, 200, { ok: true, plugins })
+    }
+
+    if (req.method === 'GET' && path === '/api/mcp') {
+      syncMcpContext(await getPodHealthSafe())
+      return sendJson(res, 200, {
+        ok: true,
+        configPath: mcpHub.getConfigPath(),
+        servers: mcpHub.listConfigured(),
+        engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+        raw: mcpHub.readRawConfig(),
+      })
+    }
+
+    if (req.method === 'POST' && path === '/api/mcp') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as { name?: string; config?: McpServerConfig }
+      if (!body.name || !body.config) {
+        return sendJson(res, 400, { ok: false, error: 'name and config are required' })
+      }
+      mcpHub.upsertServer(body.name, body.config)
+      return sendJson(res, 200, {
+        ok: true,
+        servers: mcpHub.listConfigured(),
+        engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+        raw: mcpHub.readRawConfig(),
+      })
+    }
+
+    if (req.method === 'DELETE' && path === '/api/mcp') {
+      const name = url.searchParams.get('name') || ''
+      if (!name) return sendJson(res, 400, { ok: false, error: 'Missing ?name=' })
+      mcpHub.removeServer(name)
+      return sendJson(res, 200, {
+        ok: true,
+        servers: mcpHub.listConfigured(),
+        engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+        raw: mcpHub.readRawConfig(),
+      })
+    }
+
+    if (req.method === 'POST' && path === '/api/mcp/connect') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as { name?: string }
+      if (!body.name) return sendJson(res, 400, { ok: false, error: 'name is required' })
+      try {
+        await mcpHub.ensureConnected(body.name)
+        return sendJson(res, 200, {
+          ok: true,
+          servers: mcpHub.listConfigured(),
+          engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+        })
+      } catch (e) {
+        return sendJson(res, 200, {
+          ok: false,
+          error: e instanceof Error ? e.message : String(e),
+          servers: mcpHub.listConfigured(),
+          engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+        })
+      }
+    }
+
+    if (req.method === 'POST' && path === '/api/mcp/connect-all') {
+      syncMcpContext(await getPodHealthSafe())
+      await Promise.allSettled([mcpHub.connectAll(true), claudePool.probeMcpStatuses()])
+      return sendJson(res, 200, {
+        ok: true,
+        servers: mcpHub.listConfigured(),
+        engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+      })
+    }
+
+    if (req.method === 'POST' && path === '/api/mcp/connect-connector') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as { name?: string }
+      if (!body.name) return sendJson(res, 400, { ok: false, error: 'name is required' })
+      capabilityRegistry.setConnectorStatus(body.name, 'connecting')
+      const result = await claudePool.reconnectConnector(body.name)
+      return sendJson(res, 200, {
+        ...result,
+        servers: mcpHub.listConfigured(),
+        engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+      })
+    }
+
+    if (req.method === 'GET' && path === '/api/protocols') {
+      const protocols = await protocolStore.list()
+      return sendJson(res, 200, { ok: true, dir: protocolStore.dir, protocols })
+    }
+
+    if (req.method === 'POST' && path === '/api/protocols') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as Partial<ProtocolDef> & { name?: string; promptTemplate?: string }
+      if (!body.name || !body.promptTemplate) {
+        return sendJson(res, 400, { ok: false, error: 'name and promptTemplate are required' })
+      }
+      const saved = await protocolStore.save({ ...body, name: body.name, promptTemplate: body.promptTemplate })
+      return sendJson(res, 200, { ok: true, protocol: saved, protocols: await protocolStore.list() })
+    }
+
+    if (req.method === 'DELETE' && path === '/api/protocols') {
+      const id = url.searchParams.get('id') || ''
+      if (!id) return sendJson(res, 400, { ok: false, error: 'Missing ?id=' })
+      await protocolStore.remove(id)
+      return sendJson(res, 200, { ok: true, protocols: await protocolStore.list() })
+    }
+
+    if (req.method === 'POST' && path === '/api/protocols/generate') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as {
+        description?: string
+        fromSession?: boolean
+        sessionId?: string
+      }
+      const skills = await pod.skills().catch(() => [])
+      const trace = body.fromSession
+        ? await relayLog.queryFormatted(body.sessionId || sessionId, { tail: 60, maxEntryChars: 400 })
+        : undefined
+      const draft = await generateProtocolWithModel({
+        relayConfig,
+        description: body.description,
+        sessionTrace: trace,
+        availableSkills: skills.map((s) => ({ name: s.name, description: s.description })),
+      })
+      const saved = await protocolStore.save(draft)
+      return sendJson(res, 200, { ok: true, protocol: saved, protocols: await protocolStore.list() })
     }
 
     if (req.method === 'GET' && path === '/api/files/tree') {
@@ -346,8 +1163,19 @@ function broadcast(ev: HarnessEvent | Record<string, unknown>): void {
   }
 }
 
+const broadcastMcpState = () => {
+  broadcast({
+    t: 'mcp_update',
+    servers: mcpHub.listConfigured(),
+    engineConnectors: capabilityRegistry.listEngineConnectors(relayConfig),
+  })
+}
+mcpHub.onChange(broadcastMcpState)
+capabilityRegistry.onChange(broadcastMcpState)
+
 wss.on('connection', (ws: WebSocket) => {
   ws.send(JSON.stringify({ t: 'hello', running, sessionId, engine, stats: getStats(sessionId) }))
+  ws.send(JSON.stringify({ t: 'boot_update', boot: bootState }))
 
   ws.on('message', async (raw) => {
     let msg: { t?: string; text?: string }
@@ -393,21 +1221,62 @@ wss.on('connection', (ws: WebSocket) => {
 
       running = true
       activeAbort = new AbortController()
+      syncMcpContext(health)
       const userText = msg.text.trim()
-      const skills = await pod.skills().catch(() => [])
-      const system = buildWorkspaceSystemPrompt(health.platform, health.isolationMode, skills)
+      const [skills, projectContext] = await Promise.all([getMergedSkills(health), getProjectContext(health)])
+      const workspaceCwd = health.isolationMode === 'local-process' ? health.workspaceRoot : undefined
+      const system = buildWorkspaceSystemPrompt(health.platform, health.isolationMode, skills, {
+        podShell: health.shell,
+        projectContext: engine === 'claude-code' && workspaceCwd ? undefined : projectContext,
+      })
       const getMcpBridge = () => ({ url: `${HARNESS_INTERNAL_URL}/internal/mcp-bridge`, token: MCP_BRIDGE_TOKEN })
       const stats = getStats(sessionId)
 
       try {
-        if (engine === 'claude-code') {
-          await transcript.syncToClaude(sessionId, CLAUDE_CWD)
+        if (engine === 'relay') {
+          await transcript.append(sessionId, [{ type: 'user', uuid: randomUUID(), ts: Date.now(), text: userText }])
+          const relayRes = await runRelayTurn({
+            sessionId,
+            userText,
+            relayConfig,
+            relayLog,
+            claudePool,
+            podPlatform: health.platform,
+            podShell: health.shell,
+            podIsolation: health.isolationMode,
+            workspaceCwd,
+            projectContext,
+            pod,
+            mcpHub,
+            capabilityRegistry,
+            skills,
+            getMcpBridge,
+            stats,
+            signal: activeAbort.signal,
+            emit: (ev) => broadcast(ev),
+          })
+          if (relayRes.finalText.trim()) {
+            await transcript.append(sessionId, [
+              {
+                type: 'assistant',
+                uuid: randomUUID(),
+                ts: Date.now(),
+                text: relayRes.finalText,
+                model: relayConfig.units.output.model,
+              },
+            ])
+          }
+        } else if (engine === 'claude-code') {
+          const effectiveClaudeCwd = workspaceCwd && existsSync(workspaceCwd) ? workspaceCwd : CLAUDE_CWD
+          await transcript.syncToClaude(sessionId, effectiveClaudeCwd)
           await runClaudeSdkTurn({
             sessionId,
-            claudeCwd: CLAUDE_CWD,
+            claudeCwd: effectiveClaudeCwd,
             prompt: userText,
             model: claudeModel || undefined,
             systemPrompt: system.full,
+            podShell: health.shell,
+            includeLocalPlugins: Boolean(workspaceCwd),
             pod,
             mcpHub,
             skills,
@@ -416,7 +1285,7 @@ wss.on('connection', (ws: WebSocket) => {
             signal: activeAbort.signal,
             emit: (ev) => broadcast(ev),
           })
-          await transcript.syncFromClaude(sessionId, CLAUDE_CWD)
+          await transcript.syncFromClaude(sessionId, effectiveClaudeCwd)
         } else {
           await transcript.syncFromClaude(sessionId, CLAUDE_CWD)
           await transcript.append(sessionId, [{ type: 'user', uuid: randomUUID(), ts: Date.now(), text: userText }])
@@ -425,6 +1294,7 @@ wss.on('connection', (ws: WebSocket) => {
 
           const registry = new ToolRegistry(
             createMinimalTools(health.platform, {
+              podShell: health.shell,
               mcpHub,
               getSkills: () => skills,
               getMcpBridge,
@@ -444,6 +1314,8 @@ wss.on('connection', (ws: WebSocket) => {
           })
         }
       } finally {
+        void claudePool.queryUsageLimits(true)
+        await saveStats(sessionId)
         running = false
         activeAbort = null
       }
@@ -453,4 +1325,12 @@ wss.on('connection', (ws: WebSocket) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`[harness] listening=http://${HOST}:${PORT} pod=${POD_URL} engine=${engine} session=${sessionId.slice(0, 8)}`)
+  void runStartupSystemCheck()
 })
+
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => {
+    claudePool.closeAll()
+    process.exit(0)
+  })
+}

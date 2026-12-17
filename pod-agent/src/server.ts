@@ -1,21 +1,48 @@
-import { mkdir } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, readdir, readFile, stat } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, extname, join, parse, relative, resolve } from 'node:path'
 import { exportWorkspaceZip, extractZipToWorkspace, saveFileToWorkspace } from './archive.ts'
-import { podExec } from './exec-ops.ts'
-import { podEditFile, podFileTree, podGlob, podGrep, podReadFile, podWriteFile } from './fs-ops.ts'
+import { detectPlaywrightAvailable, detectPodShell, podExec } from './exec-ops.ts'
+import { podEditFile, podFileTree, podGlob, podGrep, podReadFile, podWriteFile, resolveConfinedPath } from './fs-ops.ts'
 import { podSandboxRun } from './sandbox-ops.ts'
 import { discoverPodSkills } from './skills-ops.ts'
 
 const PORT = Number(process.env.POD_PORT || 4101)
 const HOST = process.env.POD_HOST || '127.0.0.1'
-const WORKSPACE_ROOT = resolve(process.env.WORKSPACE_ROOT || './data/workspaces/default')
+const DEFAULT_WORKSPACE_ROOT = resolve(process.env.WORKSPACE_ROOT || './data/workspaces/default')
+let workspaceRoot = DEFAULT_WORKSPACE_ROOT
 const POD_TOKEN = process.env.POD_TOKEN || 'dev-pod-token'
 const POD_ID = process.env.POD_ID || 'default'
 const ISOLATION_MODE = process.env.ISOLATION_MODE || 'local-process'
+const ALLOW_WORKSPACE_SWITCH =
+  process.env.ALLOW_WORKSPACE_SWITCH === '1' ||
+  (process.env.ALLOW_WORKSPACE_SWITCH !== '0' && (ISOLATION_MODE === 'local-process' || ISOLATION_MODE === 'smoke-test'))
 const MAX_BODY_BYTES = 150 * 1024 * 1024 // 150 MB for zip uploads
 
-await mkdir(WORKSPACE_ROOT, { recursive: true })
+await mkdir(workspaceRoot, { recursive: true })
+
+const RAW_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.mp4': 'video/mp4',
+  '.mp3': 'audio/mpeg',
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -54,8 +81,12 @@ const server = createServer(async (req, res) => {
         podId: POD_ID,
         platform: process.platform,
         arch: process.arch,
+        shell: detectPodShell().kind,
+        playwright: detectPlaywrightAvailable(),
         isolationMode: ISOLATION_MODE,
-        workspaceRoot: '/workspace',
+        workspaceRoot: ALLOW_WORKSPACE_SWITCH ? workspaceRoot : '/workspace',
+        defaultWorkspaceRoot: ALLOW_WORKSPACE_SWITCH ? DEFAULT_WORKSPACE_ROOT : '/workspace',
+        allowWorkspaceSwitch: ALLOW_WORKSPACE_SWITCH,
       })
     }
 
@@ -64,33 +95,138 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized: invalid X-Pod-Token' })
     }
 
+    if (req.method === 'GET' && path === '/workspace/config') {
+      return sendJson(res, 200, {
+        ok: true,
+        workspaceRoot: ALLOW_WORKSPACE_SWITCH ? workspaceRoot : '/workspace',
+        defaultWorkspaceRoot: ALLOW_WORKSPACE_SWITCH ? DEFAULT_WORKSPACE_ROOT : '/workspace',
+        isDefault: workspaceRoot === DEFAULT_WORKSPACE_ROOT,
+        allowWorkspaceSwitch: ALLOW_WORKSPACE_SWITCH,
+        isolationMode: ISOLATION_MODE,
+      })
+    }
+
+    if (req.method === 'POST' && path === '/workspace/select') {
+      if (!ALLOW_WORKSPACE_SWITCH) {
+        return sendJson(res, 403, { ok: false, error: `Workspace switching is disabled in ${ISOLATION_MODE} mode.` })
+      }
+      const body = await readJson<{ path?: string; reset?: boolean }>(req)
+      if (body.reset) {
+        workspaceRoot = DEFAULT_WORKSPACE_ROOT
+        await mkdir(workspaceRoot, { recursive: true })
+        console.log(`[pod-agent] workspace reset -> ${workspaceRoot}`)
+        return sendJson(res, 200, { ok: true, workspaceRoot, isDefault: true })
+      }
+      const rawPath = typeof body.path === 'string' ? body.path.trim() : ''
+      if (!rawPath) {
+        return sendJson(res, 400, { ok: false, error: 'Folder path is required.' })
+      }
+      const candidate = resolve(rawPath)
+      if (!existsSync(candidate)) {
+        return sendJson(res, 400, { ok: false, error: `Folder does not exist: ${candidate}` })
+      }
+      const st = await stat(candidate)
+      if (!st.isDirectory()) {
+        return sendJson(res, 400, { ok: false, error: `Path is not a directory: ${candidate}` })
+      }
+      workspaceRoot = candidate
+      console.log(`[pod-agent] workspace switched -> ${workspaceRoot}`)
+      return sendJson(res, 200, {
+        ok: true,
+        workspaceRoot,
+        isDefault: workspaceRoot === DEFAULT_WORKSPACE_ROOT,
+      })
+    }
+
+    if (req.method === 'POST' && path === '/workspace/browse') {
+      if (!ALLOW_WORKSPACE_SWITCH) {
+        return sendJson(res, 403, { ok: false, error: `Directory browsing is disabled in ${ISOLATION_MODE} mode.` })
+      }
+      const body = await readJson<{ dir?: string }>(req)
+      const target = resolve(typeof body.dir === 'string' && body.dir.trim() ? body.dir.trim() : workspaceRoot)
+      if (!existsSync(target)) {
+        return sendJson(res, 400, { ok: false, error: `Directory does not exist: ${target}` })
+      }
+      const st = await stat(target)
+      if (!st.isDirectory()) {
+        return sendJson(res, 400, { ok: false, error: `Not a directory: ${target}` })
+      }
+      const entries = await readdir(target, { withFileTypes: true }).catch(() => [])
+      const dirs = entries
+        .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+        .map((e) => ({ name: e.name, path: resolve(target, e.name) }))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 200)
+      const rootDir = parse(target).root
+      const parent = target === rootDir ? null : dirname(target)
+      return sendJson(res, 200, { ok: true, dir: target, parent, dirs })
+    }
+
+    if (req.method === 'GET' && path === '/fs/raw') {
+      const rawParam = (url.searchParams.get('path') || '').trim()
+      if (!rawParam) return sendJson(res, 400, { ok: false, error: 'Missing ?path= query param' })
+      let full: string
+      try {
+        full = resolveConfinedPath(rawParam, workspaceRoot)
+      } catch {
+        return sendJson(res, 403, { ok: false, error: 'Path escapes workspace root' })
+      }
+      if (!existsSync(full)) return sendJson(res, 404, { ok: false, error: 'File not found' })
+      const st = await stat(full)
+      if (!st.isFile()) return sendJson(res, 400, { ok: false, error: 'Path is not a file' })
+      if (st.size > 50 * 1024 * 1024) return sendJson(res, 413, { ok: false, error: 'File exceeds 50MB viewer limit' })
+      const buf = await readFile(full)
+      const mime = RAW_MIME[extname(full).toLowerCase()] || 'application/octet-stream'
+      const baseName = parse(full).base
+      const asciiName = baseName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '')
+      const encodedName = encodeURIComponent(baseName)
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Length': String(buf.byteLength),
+        'Content-Disposition': `inline; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
+        'Cache-Control': 'no-store',
+      })
+      res.end(buf)
+      return
+    }
+
     if (req.method === 'GET' && path === '/fs/tree') {
       const depth = Number(url.searchParams.get('depth') || 4)
-      const data = await podFileTree(WORKSPACE_ROOT, Number.isFinite(depth) ? depth : 4)
+      const data = await podFileTree(workspaceRoot, Number.isFinite(depth) ? depth : 4)
       return sendJson(res, 200, { ok: true, ...data })
     }
 
     if (req.method === 'POST' && path === '/fs/read') {
       const body = await readJson<{ file_path?: string; offset?: number; limit?: number; raw?: boolean }>(req)
-      const result = await podReadFile(WORKSPACE_ROOT, body)
+      const home = homedir()
+      const extraReadRoots =
+        ALLOW_WORKSPACE_SWITCH && ISOLATION_MODE === 'local-process'
+          ? [
+              join(home, '.claude', 'skills'),
+              join(home, '.claude', 'commands'),
+              join(home, '.claude', 'plugins'),
+              join(home, '.agents', 'skills'),
+            ]
+          : undefined
+      const result = await podReadFile(workspaceRoot, body, { extraReadRoots })
       return sendJson(res, 200, result)
     }
 
     if (req.method === 'POST' && path === '/fs/write') {
       const body = await readJson<{ file_path?: string; content?: string }>(req)
-      const result = await podWriteFile(WORKSPACE_ROOT, body)
+      const result = await podWriteFile(workspaceRoot, body)
       return sendJson(res, 200, result)
     }
 
     if (req.method === 'POST' && path === '/fs/edit') {
       const body = await readJson<{ file_path?: string; old_string?: string; new_string?: string; replace_all?: boolean }>(req)
-      const result = await podEditFile(WORKSPACE_ROOT, body)
+      const result = await podEditFile(workspaceRoot, body)
       return sendJson(res, 200, result)
     }
 
     if (req.method === 'POST' && path === '/fs/glob') {
       const body = await readJson<{ pattern?: string; path?: string }>(req)
-      const result = await podGlob(WORKSPACE_ROOT, body)
+      const result = await podGlob(workspaceRoot, body)
       return sendJson(res, 200, result)
     }
 
@@ -103,13 +239,13 @@ const server = createServer(async (req, res) => {
         output_mode?: string
         head_limit?: number
       }>(req)
-      const result = await podGrep(WORKSPACE_ROOT, body)
+      const result = await podGrep(workspaceRoot, body)
       return sendJson(res, 200, result)
     }
 
     if (req.method === 'POST' && path === '/exec') {
       const body = await readJson<{ command?: string; cwd?: string; timeout?: number }>(req)
-      const result = await podExec(WORKSPACE_ROOT, body)
+      const result = await podExec(workspaceRoot, body)
       return sendJson(res, 200, result)
     }
 
@@ -124,12 +260,12 @@ const server = createServer(async (req, res) => {
         mcp_bridge_url?: string
         mcp_bridge_token?: string
       }>(req)
-      const result = await podSandboxRun(WORKSPACE_ROOT, body)
+      const result = await podSandboxRun(workspaceRoot, body)
       return sendJson(res, 200, result)
     }
 
     if (req.method === 'GET' && path === '/skills') {
-      const skills = discoverPodSkills(WORKSPACE_ROOT)
+      const skills = discoverPodSkills(workspaceRoot, ALLOW_WORKSPACE_SWITCH && ISOLATION_MODE === 'local-process')
       return sendJson(res, 200, { ok: true, skills })
     }
 
@@ -137,7 +273,7 @@ const server = createServer(async (req, res) => {
       const subdir = url.searchParams.get('subdir') || '.'
       const buf = await readBody(req)
       if (!buf.length) return sendJson(res, 400, { ok: false, error: 'Empty zip body' })
-      const summary = await extractZipToWorkspace(WORKSPACE_ROOT, buf, subdir)
+      const summary = await extractZipToWorkspace(workspaceRoot, buf, subdir)
       return sendJson(res, 200, { ok: true, ...summary })
     }
 
@@ -145,12 +281,12 @@ const server = createServer(async (req, res) => {
       const relPath = url.searchParams.get('path') || ''
       if (!relPath) return sendJson(res, 400, { ok: false, error: 'Missing ?path= query param' })
       const buf = await readBody(req)
-      const summary = await saveFileToWorkspace(WORKSPACE_ROOT, relPath, buf)
+      const summary = await saveFileToWorkspace(workspaceRoot, relPath, buf)
       return sendJson(res, 200, { ok: true, ...summary })
     }
 
     if (req.method === 'GET' && path === '/archive/export-zip') {
-      const zipBuf = await exportWorkspaceZip(WORKSPACE_ROOT)
+      const zipBuf = await exportWorkspaceZip(workspaceRoot)
       res.writeHead(200, {
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="workspace-${POD_ID}.zip"`,
@@ -169,5 +305,5 @@ const server = createServer(async (req, res) => {
 })
 
 server.listen(PORT, HOST, () => {
-  console.log(`[pod-agent] pod=${POD_ID} isolation=${ISOLATION_MODE} root=${WORKSPACE_ROOT} listening=http://${HOST}:${PORT}`)
+  console.log(`[pod-agent] pod=${POD_ID} isolation=${ISOLATION_MODE} root=${workspaceRoot} listening=http://${HOST}:${PORT}`)
 })

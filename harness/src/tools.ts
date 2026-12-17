@@ -1,6 +1,49 @@
+import { runLoadSkillLookup } from './claude-catalog.ts'
 import type { McpHub } from './mcp-hub.ts'
 import type { WorkspaceClient, PodOpResult, PodSkill } from './pod-client.ts'
 import type { ProviderToolDef } from './providers/types.ts'
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length
+  const n = b.length
+  if (!m) return n
+  if (!n) return m
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j)
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]!
+    dp[0] = i
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j]!
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost)
+      prev = tmp
+    }
+  }
+  return dp[n]!
+}
+
+export function resolveSkillByName(skills: PodSkill[], requested: string): { skill?: PodSkill; fuzzyMatched?: boolean } {
+  const raw = requested.trim().replace(/^\/+/, '').toLowerCase()
+  if (!raw) return {}
+  const exact = skills.find((s) => s.name.toLowerCase() === raw)
+  if (exact) return { skill: exact }
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const rawNorm = norm(raw)
+  const normalized = skills.find((s) => norm(s.name) === rawNorm)
+  if (normalized) return { skill: normalized, fuzzyMatched: true }
+  let best: PodSkill | undefined
+  let bestDist = Infinity
+  for (const s of skills) {
+    const d = levenshtein(rawNorm, norm(s.name))
+    const maxDist = rawNorm.length >= 6 ? 2 : 1
+    if (d <= maxDist && d < bestDist) {
+      bestDist = d
+      best = s
+    }
+  }
+  if (best) return { skill: best, fuzzyMatched: true }
+  return {}
+}
 
 export type RateLimitWindow = {
   pct: number
@@ -15,6 +58,8 @@ export type SessionStats = {
   cacheWrite: number
   cacheHitPct: number
   costUsd: number
+  apiCostUsd?: number
+  claudeSubCostUsd?: number
   turns: number
   apiMs: number
   model?: string
@@ -34,6 +79,52 @@ export type HarnessEvent =
   | { t: 'stats'; stats: SessionStats }
   | { t: 'turn_done'; ok: boolean; interrupted?: boolean; error?: string; turns: number; costUsd: number }
   | { t: 'status'; message: string }
+  | { t: 'relay_turn_start'; turnId: string; directive: string; maxHandovers: number }
+  | {
+      t: 'relay_unit_start'
+      turnId: string
+      tier: 'tier1' | 'tier2' | 'tier3'
+      model: string
+      effort?: string
+      spawnMs: number
+      brief: string
+    }
+  | {
+      t: 'relay_handover'
+      turnId: string
+      from: 'tier1' | 'tier2' | 'tier3'
+      to: 'tier1' | 'tier2' | 'tier3'
+      hop: number
+      maxHops: number
+      brief: string
+      artifacts: string[]
+    }
+  | {
+      t: 'relay_guard_block'
+      turnId: string
+      from: 'tier1' | 'tier2' | 'tier3'
+      to: 'tier1' | 'tier2' | 'tier3'
+      reason: string
+    }
+  | {
+      t: 'relay_unit_done'
+      turnId: string
+      tier: 'tier1' | 'tier2' | 'tier3'
+      status: 'complete' | 'halted'
+      durationMs: number
+      toolCalls: number
+      costUsd: number
+    }
+  | { t: 'relay_output_start'; turnId: string; model: string; reportPath?: string }
+  | {
+      t: 'relay_output_done'
+      turnId: string
+      bubbles: string[]
+      rawText: string
+      reportPath?: string
+      durationMs: number
+      costUsd: number
+    }
 
 export type ToolContext = {
   pod: WorkspaceClient
@@ -53,15 +144,19 @@ export interface MinimalTool {
 export function createMinimalTools(
   podPlatform: string,
   opts?: {
+    podShell?: 'git-bash' | 'powershell' | 'bash'
     mcpHub?: McpHub
     getSkills?: () => PodSkill[]
     getMcpBridge?: () => { url: string; token: string } | undefined
   },
 ): MinimalTool[] {
-  const isWin = podPlatform === 'win32'
-  const bashDesc = isWin
-    ? 'Execute a shell command in Windows PowerShell 5.1 inside the user workspace pod (/workspace). Use PowerShell syntax (; to chain, not &&).'
-    : 'Execute a shell command in /bin/bash inside the isolated user workspace pod (/workspace).'
+  const shell = opts?.podShell ?? (podPlatform === 'win32' ? 'powershell' : 'bash')
+  const bashDesc =
+    shell === 'git-bash'
+      ? 'Execute a Git Bash (POSIX bash) command on Windows inside the user workspace pod (/workspace). Standard bash syntax (&&, pipes, heredocs, rg, sed, curl) works. Prefer Grep or `rg` for recursive search.'
+      : shell === 'powershell'
+        ? 'Execute a shell command in Windows PowerShell 5.1 inside the user workspace pod (/workspace). Use PowerShell syntax (; to chain, not &&).'
+        : 'Execute a shell command in /bin/bash inside the isolated user workspace pod (/workspace).'
 
   const tools: MinimalTool[] = [
     {
@@ -194,26 +289,20 @@ export function createMinimalTools(
     {
       name: 'load_skill',
       aliases: ['Skill'],
-      description: 'Load the full instructions of a workspace skill discovered in /workspace/.claude/skills/*/SKILL.md.',
+      description:
+        'Load the full instructions of an installed skill or command (workspace, nested sub-repo, Claude plugin, or global) by exact name, OR search all installed skills by keyword using query.',
       inputSchema: {
         type: 'object',
         properties: {
-          name: { type: 'string', description: 'Exact skill name.' },
+          name: { type: 'string', description: 'Exact skill/command name to load (e.g. fde-workflow, find-convo, ponytail:plan).' },
+          skill: { type: 'string', description: 'Alias for name.' },
+          query: { type: 'string', description: 'Keyword/topic query to search across all installed skills (names, descriptions, and bodies).' },
         },
-        required: ['name'],
       },
       isConcurrencySafe: true,
       async run(input) {
-        const name = typeof input.name === 'string' ? input.name.trim().toLowerCase() : ''
         const skills = opts?.getSkills?.() ?? []
-        const found = skills.find((s) => s.name.toLowerCase() === name)
-        if (!found) {
-          return {
-            output: `Skill "${input.name}" not found. Available skills: ${skills.map((s) => s.name).join(', ') || '(none)'}`,
-            isError: true,
-          }
-        }
-        return { output: `# Skill: ${found.name} (${found.path})\n\n${found.content}` }
+        return runLoadSkillLookup(skills, input)
       },
     },
   ]

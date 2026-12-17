@@ -14,8 +14,29 @@ export type PodHealth = {
   podId: string
   platform: string
   arch: string
+  shell?: 'git-bash' | 'powershell' | 'bash'
+  playwright?: boolean
   isolationMode: string
   workspaceRoot: string
+  defaultWorkspaceRoot?: string
+  allowWorkspaceSwitch?: boolean
+}
+
+export type PodWorkspaceConfig = {
+  ok: boolean
+  workspaceRoot: string
+  defaultWorkspaceRoot: string
+  isDefault: boolean
+  allowWorkspaceSwitch: boolean
+  isolationMode: string
+}
+
+export type PodBrowseResult = {
+  ok: boolean
+  dir: string
+  parent: string | null
+  dirs: Array<{ name: string; path: string }>
+  error?: string
 }
 
 export type TreeNode = {
@@ -30,6 +51,7 @@ export type PodSkill = {
   name: string
   description: string
   path: string
+  scope?: 'workspace' | 'plugin' | 'global'
   content: string
 }
 
@@ -115,6 +137,18 @@ export class WorkspaceClient {
     return res.skills ?? []
   }
 
+  async workspaceConfig(): Promise<PodWorkspaceConfig> {
+    return this.requestJson('/workspace/config', { method: 'GET' })
+  }
+
+  async selectWorkspace(opts: { path?: string; reset?: boolean }): Promise<{ ok: boolean; workspaceRoot?: string; isDefault?: boolean; error?: string }> {
+    return this.requestJson('/workspace/select', { method: 'POST', body: JSON.stringify(opts) })
+  }
+
+  async browseDirs(dir?: string): Promise<PodBrowseResult> {
+    return this.requestJson('/workspace/browse', { method: 'POST', body: JSON.stringify(dir ? { dir } : {}) })
+  }
+
   async uploadZip(zipBuf: Buffer, subdir = '.'): Promise<{ ok: boolean; extractedFiles: number; totalBytes: number }> {
     const res = await fetch(`${this.baseUrl}/archive/upload-zip?subdir=${encodeURIComponent(subdir)}`, {
       method: 'POST',
@@ -141,6 +175,21 @@ export class WorkspaceClient {
     const data = (await res.json()) as { ok: boolean; path: string; bytes: number; error?: string }
     if (!res.ok || !data.ok) throw new Error(data.error || `Upload file failed (${res.status})`)
     return data
+  }
+
+  async readRaw(relPath: string): Promise<{ ok: boolean; status: number; contentType: string; disposition?: string; body: Buffer }> {
+    const res = await fetch(`${this.baseUrl}/fs/raw?path=${encodeURIComponent(relPath)}`, {
+      method: 'GET',
+      headers: { 'X-Pod-Token': this.token },
+    })
+    const body = Buffer.from(await res.arrayBuffer())
+    return {
+      ok: res.ok,
+      status: res.status,
+      contentType: res.headers.get('content-type') || 'application/octet-stream',
+      disposition: res.headers.get('content-disposition') || undefined,
+      body,
+    }
   }
 
   async exportZip(): Promise<Buffer> {

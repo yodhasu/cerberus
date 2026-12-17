@@ -1,0 +1,296 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Chakra Petch", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    height: 100%;
+    background-color: #000000;
+    color: #e8ecf2;
+    font-family: var(--font-mono);
+    letter-spacing: 0.015em;
+  }
+
+  /* Strict zero-rounded brutalist geometry */
+  *,
+  *::before,
+  *::after {
+    border-radius: 0 !important;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #5c3110 #050505;
+  }
+
+  *::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #050505;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #5c3110;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: #e87d24;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Stark NERV / EVA diagonal hazard striping */
+.hazard-stripe-x {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #d96b16 0px,
+    #d96b16 10px,
+    #000000 10px,
+    #000000 20px
+  );
+}
+
+.hazard-stripe-y {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #c86112 0px,
+    #c86112 10px,
+    #000000 10px,
+    #000000 20px
+  );
+}
+
+/* Copland OS / NAVI horizontal titlebar rules */
+.copland-titlebar-rules {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 122, 26, 0.45) 0px,
+    rgba(255, 122, 26, 0.45) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+.copland-titlebar-rules-cyan {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(44, 200, 255, 0.5) 0px,
+    rgba(44, 200, 255, 0.5) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+.copland-titlebar-rules-emerald {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(34, 229, 139, 0.45) 0px,
+    rgba(34, 229, 139, 0.45) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+.copland-titlebar-rules-idle {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(152, 163, 179, 0.25) 0px,
+    rgba(152, 163, 179, 0.25) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+/* Pitch-black void + subtle technical grid */
+.console-void-bg {
+  background-color: #000000;
+  background-image:
+    radial-gradient(circle at 50% 48%, rgba(34, 229, 139, 0.045), transparent 56%),
+    linear-gradient(to right, rgba(255, 122, 26, 0.025) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 122, 26, 0.025) 1px, transparent 1px);
+  background-size: 100% 100%, 44px 44px, 44px 44px;
+}
+
+/* Subtle CRT scanlines + very light vignette */
+.crt-scanlines::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 90;
+  background:
+    repeating-linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0) 0px,
+      rgba(0, 0, 0, 0) 2px,
+      rgba(0, 0, 0, 0.14) 2px,
+      rgba(0, 0, 0, 0.14) 4px
+    ),
+    radial-gradient(circle at 50% 50%, transparent 78%, rgba(0, 0, 0, 0.16) 100%);
+}
+
+.kanji-glow {
+  text-shadow: 0 0 18px rgba(255, 122, 26, 0.35);
+}
+
+@keyframes bus-flow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-bus-flow {
+  animation: bus-flow 0.65s linear infinite;
+}
+
+/* Working unit: sky-blue ON/OFF flicker at exact 1/4 sec (250ms) interval */
+@keyframes hex-flicker-250 {
+  0%, 49.9% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0.18;
+  }
+}
+
+.animate-hex-flicker {
+  animation: hex-flicker-250 0.25s steps(1, end) infinite;
+}
+
+.animate-dot-blink {
+  animation: hex-flicker-250 0.25s steps(1, end) infinite;
+}
+
+/* Retro sci-fi CRT channel-switch & phosphor power-on flicker transitions */
+@keyframes crt-flicker-in {
+  0% {
+    opacity: 0;
+    filter: brightness(2.6) contrast(1.6);
+    transform: scaleY(0.985) translateX(-3px);
+  }
+  16% {
+    opacity: 0.92;
+    filter: brightness(1.7);
+    transform: scaleY(1.006) translateX(2px);
+  }
+  28% {
+    opacity: 0.14;
+    filter: brightness(0.7);
+    transform: translateX(-2px);
+  }
+  44% {
+    opacity: 0.96;
+    filter: brightness(1.4);
+    transform: translateX(1px);
+  }
+  58% {
+    opacity: 0.35;
+    filter: brightness(0.9);
+    transform: translateX(-1px);
+  }
+  74% {
+    opacity: 1;
+    filter: brightness(1.2);
+    transform: translateX(0);
+  }
+  86% {
+    opacity: 0.72;
+    filter: brightness(1.05);
+  }
+  100% {
+    opacity: 1;
+    filter: brightness(1);
+    transform: none;
+  }
+}
+
+@keyframes crt-flicker-out {
+  0% {
+    opacity: 1;
+    filter: brightness(1);
+    transform: none;
+  }
+  20% {
+    opacity: 0.3;
+    filter: brightness(1.8);
+    transform: translateX(2px);
+  }
+  38% {
+    opacity: 0.95;
+    filter: brightness(1.3);
+    transform: translateX(-2px);
+  }
+  55% {
+    opacity: 0.12;
+    filter: brightness(2.2);
+    transform: scaleY(0.97) translateX(3px);
+  }
+  72% {
+    opacity: 0.65;
+    filter: brightness(1.5);
+    transform: scaleY(0.99);
+  }
+  88% {
+    opacity: 0.08;
+    filter: brightness(2.4);
+    transform: scaleY(0.92);
+  }
+  100% {
+    opacity: 0;
+    filter: brightness(0.2);
+    transform: scaleY(0.88);
+  }
+}
+
+@keyframes crt-cursor-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.animate-crt-flicker-in {
+  animation: crt-flicker-in 0.36s steps(1, end) forwards;
+}
+
+.animate-crt-flicker-out {
+  animation: crt-flicker-out 0.32s steps(1, end) forwards;
+}
+
+.animate-crt-cursor {
+  animation: crt-cursor-blink 0.7s steps(1, end) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-bus-flow,
+  .animate-hex-flicker,
+  .animate-dot-blink,
+  .animate-crt-flicker-in,
+  .animate-crt-flicker-out,
+  .animate-crt-cursor {
+    animation: none;
+  }
+}

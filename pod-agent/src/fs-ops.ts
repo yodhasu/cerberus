@@ -7,7 +7,39 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node
 const MAX_READ_LINES = 2000
 const MAX_LINE_CHARS = 2000
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp'])
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.next', '.turbo', '__pycache__'])
+const IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'target',
+  '.next',
+  '.turbo',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.cache',
+  '_wt',
+])
+const RG_EXCLUDE_GLOBS = [
+  '!**/node_modules/**',
+  '!**/.git/**',
+  '!**/dist/**',
+  '!**/build/**',
+  '!**/target/**',
+  '!**/.next/**',
+  '!**/.turbo/**',
+  '!**/__pycache__/**',
+  '!**/.venv/**',
+  '!**/venv/**',
+  '!**/.cache/**',
+  '!**/_wt/**',
+  '!**/_wt-*/**',
+]
+
+function isIgnoredDirName(name: string): boolean {
+  return IGNORED_DIRS.has(name) || name.startsWith('_wt-')
+}
 
 export type ToolImageBlock = {
   mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
@@ -62,11 +94,46 @@ export function resolveConfinedPath(rawPath: string, workspaceRoot: string): str
   return candidate
 }
 
-async function assertSymlinkConfined(absPath: string, workspaceRoot: string): Promise<void> {
-  const rootReal = await realpath(workspaceRoot).catch(() => resolve(workspaceRoot))
+function normalizeMaybePosixDrivePath(rawPath: string): string {
+  // Convert Git Bash drive paths like /c/Users/... -> C:\Users\... on win32
+  if (process.platform === 'win32' && /^\/([a-zA-Z])\/(.*)$/.test(rawPath)) {
+    return rawPath.replace(/^\/([a-zA-Z])\//, (_, d: string) => `${d.toUpperCase()}:/`)
+  }
+  return rawPath
+}
+
+function isWithinDir(targetAbs: string, rootAbs: string): boolean {
+  if (process.platform === 'win32') {
+    const t = targetAbs.toLowerCase()
+    const r = rootAbs.toLowerCase()
+    return t === r || t.startsWith(r + sep)
+  }
+  return targetAbs === rootAbs || targetAbs.startsWith(rootAbs + sep)
+}
+
+function resolveAllowedReadPath(
+  rawPath: string,
+  workspaceRoot: string,
+  extraReadRoots: string[] = [],
+): { abs: string; root: string; isExternal: boolean } {
+  const trimmed = normalizeMaybePosixDrivePath((rawPath || '.').trim())
+  if (extraReadRoots.length > 0 && isAbsolute(trimmed)) {
+    const resolvedRaw = resolve(trimmed)
+    for (const extra of extraReadRoots) {
+      const extraRoot = resolve(extra)
+      if (isWithinDir(resolvedRaw, extraRoot)) {
+        return { abs: resolvedRaw, root: extraRoot, isExternal: true }
+      }
+    }
+  }
+  return { abs: resolveConfinedPath(rawPath, workspaceRoot), root: resolve(workspaceRoot), isExternal: false }
+}
+
+async function assertSymlinkConfined(absPath: string, allowedRoot: string): Promise<void> {
+  const rootReal = await realpath(allowedRoot).catch(() => resolve(allowedRoot))
   if (existsSync(absPath)) {
     const targetReal = await realpath(absPath)
-    if (targetReal !== rootReal && !targetReal.startsWith(rootReal + sep)) {
+    if (!isWithinDir(targetReal, rootReal)) {
       throw new Error(`Symlink escapes workspace root: ${absPath}`)
     }
   }
@@ -206,13 +273,15 @@ function applyEditNormalized(
 export async function podReadFile(
   workspaceRoot: string,
   params: { file_path?: string; offset?: number; limit?: number; raw?: boolean },
+  opts?: { extraReadRoots?: string[] },
 ): Promise<PodOpResult> {
   const rawPath = typeof params.file_path === 'string' ? params.file_path : ''
   if (!rawPath) return { output: 'file_path is required.', isError: true }
 
-  const abs = resolveConfinedPath(rawPath, workspaceRoot)
-  await assertSymlinkConfined(abs, workspaceRoot)
-  const vpath = toVirtualPath(abs, workspaceRoot)
+  const resolved = resolveAllowedReadPath(rawPath, workspaceRoot, opts?.extraReadRoots)
+  const abs = resolved.abs
+  await assertSymlinkConfined(abs, resolved.root)
+  const vpath = resolved.isExternal ? abs.replaceAll('\\', '/') : toVirtualPath(abs, workspaceRoot)
 
   if (!existsSync(abs)) {
     return { output: `File not found: ${vpath}`, isError: true }
@@ -378,7 +447,7 @@ async function walkFiles(rootDir: string, maxFiles: number, out: string[]): Prom
   const entries = await readdir(rootDir, { withFileTypes: true }).catch(() => [])
   for (const e of entries) {
     if (out.length >= maxFiles) return true
-    if (e.isDirectory() && IGNORED_DIRS.has(e.name)) continue
+    if (e.isDirectory() && isIgnoredDirName(e.name)) continue
     const full = join(rootDir, e.name)
     if (e.isDirectory()) {
       const truncated = await walkFiles(full, maxFiles, out)
@@ -420,13 +489,21 @@ export async function podGlob(
   }
 }
 
-function tryRipgrep(args: string[], cwd: string): Promise<{ ok: true; stdout: string } | { ok: false }> {
+type RipgrepResult =
+  | { ok: true; stdout: string }
+  | { ok: false; reason: 'enoent' | 'timeout' | 'error'; stdout: string; stderr: string }
+
+function tryRipgrep(args: string[], cwd: string): Promise<RipgrepResult> {
   return new Promise((done) => {
-    execFile('rg', args, { cwd, windowsHide: true, timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+    execFile('rg', args, { cwd, windowsHide: true, timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (!err) return done({ ok: true, stdout })
-      const code = (err as { code?: unknown }).code
-      if (code === 1) return done({ ok: true, stdout: '' })
-      done({ ok: false })
+      const e = err as { code?: unknown; killed?: boolean; signal?: string }
+      if (e.code === 1) return done({ ok: true, stdout: '' })
+      if (e.code === 'ENOENT') return done({ ok: false, reason: 'enoent', stdout: stdout ?? '', stderr: stderr ?? '' })
+      if (e.killed || e.signal === 'SIGTERM') {
+        return done({ ok: false, reason: 'timeout', stdout: stdout ?? '', stderr: stderr ?? '' })
+      }
+      done({ ok: false, reason: 'error', stdout: stdout ?? '', stderr: stderr ?? '' })
     })
   })
 }
@@ -454,7 +531,8 @@ export async function podGrep(
     typeof params.head_limit === 'number' && params.head_limit > 0 ? Math.min(Math.floor(params.head_limit), 500) : 100
   const globFilter = typeof params.glob === 'string' && params.glob.trim() ? params.glob.trim() : undefined
 
-  const rgArgs = ['--no-heading', '--color=never']
+  const rgArgs = ['--no-heading', '--color=never', '--max-filesize', '2M']
+  for (const ex of RG_EXCLUDE_GLOBS) rgArgs.push('--glob', ex)
   if (ignoreCase) rgArgs.push('-i')
   if (mode === 'files_with_matches') rgArgs.push('-l')
   else if (mode === 'count') rgArgs.push('-c')
@@ -471,10 +549,34 @@ export async function podGrep(
       output: shown.length ? shown.join('\n') + suffix : `No matches for /${pattern}/ in ${toVirtualPath(target, workspaceRoot)}.`,
     }
   }
+  if (rgRes.reason === 'timeout') {
+    const partial = rgRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(0, headLimit)
+    if (partial.length) {
+      return { output: `${partial.join('\n')}\n... [grep timed out after 15s; showing ${partial.length} partial results — narrow path or glob]` }
+    }
+    return {
+      output: `Grep timed out after 15s searching ${toVirtualPath(target, workspaceRoot)} — narrow the path or glob filter.`,
+      isError: true,
+    }
+  }
+  if (rgRes.reason === 'error') {
+    const msg = rgRes.stderr.trim() || `rg failed for pattern "${pattern}"`
+    return { output: msg, isError: true }
+  }
+
+  let jsPattern = pattern
+  let jsFlags = ignoreCase ? 'i' : ''
+  const inlineFlags = /^\(\?([imsu]+)\)/.exec(jsPattern)
+  if (inlineFlags) {
+    for (const f of inlineFlags[1]!) {
+      if (!jsFlags.includes(f)) jsFlags += f
+    }
+    jsPattern = jsPattern.slice(inlineFlags[0].length)
+  }
 
   let re: RegExp
   try {
-    re = new RegExp(pattern, ignoreCase ? 'i' : '')
+    re = new RegExp(jsPattern, jsFlags)
   } catch (e) {
     return { output: `Invalid regex "${pattern}": ${e instanceof Error ? e.message : e}`, isError: true }
   }
@@ -528,7 +630,7 @@ export async function podFileTree(workspaceRoot: string, maxDepth = 4): Promise<
       const full = join(dir, e.name)
       const rel = relative(root, full).replaceAll('\\', '/')
       if (e.isDirectory()) {
-        const skipChildren = IGNORED_DIRS.has(e.name) || depth >= maxDepth
+        const skipChildren = isIgnoredDirName(e.name) || depth >= maxDepth
         const children = skipChildren ? [] : await build(full, depth + 1)
         nodes.push({ name: e.name, path: rel, type: 'dir', children })
       } else if (e.isFile()) {

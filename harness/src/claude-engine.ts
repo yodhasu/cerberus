@@ -1,6 +1,8 @@
 import { mkdir } from 'node:fs/promises'
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
+import { runLoadSkillLookup } from './claude-catalog.ts'
+import { getLocalDirPluginsForSdk } from './claude-plugins.ts'
 import type { McpHub } from './mcp-hub.ts'
 import type { PodSkill, WorkspaceClient } from './pod-client.ts'
 import type { HarnessEvent, RateLimitWindow, SessionStats } from './tools.ts'
@@ -8,6 +10,7 @@ import { findClaudeTranscriptFile } from './transcript.ts'
 
 const DISABLED_BUILTIN_TOOLS = [
   'Bash',
+  'PowerShell',
   'Read',
   'Write',
   'Edit',
@@ -46,6 +49,8 @@ export async function runClaudeSdkTurn(opts: {
   prompt: string
   model?: string
   systemPrompt: string
+  podShell?: 'git-bash' | 'powershell' | 'bash'
+  includeLocalPlugins?: boolean
   pod: WorkspaceClient
   mcpHub: McpHub
   skills: PodSkill[]
@@ -55,6 +60,8 @@ export async function runClaudeSdkTurn(opts: {
   emit: (ev: HarnessEvent) => void
 }): Promise<{ ok: boolean; interrupted: boolean; costUsd: number; turns: number; error?: string }> {
   await mkdir(opts.claudeCwd, { recursive: true })
+  const shell = opts.podShell ?? (process.platform === 'win32' ? 'powershell' : 'bash')
+  const extraPlugins = opts.includeLocalPlugins ? getLocalDirPluginsForSdk() : []
 
   const wrap = async (
     name: string,
@@ -124,7 +131,11 @@ export async function runClaudeSdkTurn(opts: {
       ),
       tool(
         'Bash',
-        'Execute a shell command inside the isolated /workspace pod.',
+        shell === 'git-bash'
+          ? 'Execute a POSIX Git Bash command inside the isolated /workspace pod (&&, pipes, rg, sed, awk, git, node, python). Prefer the Grep tool or `rg` for recursive search.'
+          : shell === 'powershell'
+            ? 'Execute a PowerShell command inside the isolated /workspace pod.'
+            : 'Execute a bash shell command inside the isolated /workspace pod.',
         { command: z.string(), cwd: z.string().optional(), timeout: z.number().optional() },
         (args) => wrap('Bash', args, () => opts.pod.exec(args, opts.signal)),
       ),
@@ -151,19 +162,13 @@ export async function runClaudeSdkTurn(opts: {
       ),
       tool(
         'load_skill',
-        'Load the full instructions of a workspace skill from /workspace/.claude/skills/<name>/SKILL.md.',
-        { name: z.string() },
-        (args) =>
-          wrap('load_skill', args, async () => {
-            const found = opts.skills.find((s) => s.name.toLowerCase() === args.name.trim().toLowerCase())
-            if (!found) {
-              return {
-                output: `Skill "${args.name}" not found. Available: ${opts.skills.map((s) => s.name).join(', ') || '(none)'}`,
-                isError: true,
-              }
-            }
-            return { output: `# Skill: ${found.name} (${found.path})\n\n${found.content}` }
-          }),
+        'Load the full instructions of any workspace, nested sub-repo, plugin, or global skill by name, or search by keyword using query.',
+        {
+          name: z.string().optional(),
+          skill: z.string().optional(),
+          query: z.string().optional(),
+        },
+        (args) => wrap('load_skill', args, async () => runLoadSkillLookup(opts.skills, args)),
       ),
       tool(
         'mcp_discover',
@@ -215,7 +220,10 @@ export async function runClaudeSdkTurn(opts: {
         cwd: opts.claudeCwd,
         ...(existingFile ? { resume: opts.sessionId } : { sessionId: opts.sessionId }),
         ...(opts.model ? { model: opts.model } : {}),
-        systemPrompt: opts.systemPrompt,
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPrompt },
+        settingSources: ['user', 'project', 'local'],
+        skills: 'all',
+        ...(extraPlugins.length ? { plugins: extraPlugins } : {}),
         disallowedTools: DISABLED_BUILTIN_TOOLS,
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,

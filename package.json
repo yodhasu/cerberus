@@ -3,12 +3,16 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "bin": {
+    "cerberus": "./bin/cerberus.mjs"
+  },
   "scripts": {
-    "setup": "npm --prefix pod-agent install && npm --prefix harness install",
+    "setup": "npm --prefix pod-agent install && npm --prefix harness install && npm --prefix web install && npm --prefix web run build",
     "dev": "node scripts/dev.mjs",
     "pod": "node pod-agent/src/server.ts",
     "harness": "node harness/src/server.ts",
-    "check": "npm --prefix pod-agent run check && npm --prefix harness run check",
+    "build:web": "npm --prefix web run build",
+    "check": "npm --prefix pod-agent run check && npm --prefix harness run check && npm --prefix web run check",
     "test": "node scripts/smoke-test.mjs"
   }
 }

@@ -21,8 +21,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    pids_limit: 256
-    mem_limit: 2g
+    shm_size: 512m
+    pids_limit: 512
+    mem_limit: 3g
 
   # Shared AI harness control plane:
   # - Holds LLM API keys and session state
@@ -43,7 +44,7 @@ services:
       HARNESS_DATA_DIR: /data/harness
       CLAUDE_CONFIG_DIR: /data/harness/.claude
     ports:
-      - "${HARNESS_PORT:-4100}:4100"
+      - "${HARNESS_BIND_IP:-127.0.0.1}:${HARNESS_PORT:-4100}:4100"
     volumes:
       - harness-data:/data/harness
     networks:

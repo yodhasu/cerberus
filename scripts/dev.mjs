@@ -15,7 +15,7 @@ if (existsSync(envFile) && typeof process.loadEnvFile === 'function') {
 const podPort = process.env.POD_PORT || '4101'
 const harnessPort = process.env.HARNESS_PORT || '4100'
 const podToken = process.env.POD_TOKEN || 'dev-pod-token'
-const workspaceRoot = resolve(ROOT, 'data/workspaces/default')
+const workspaceRoot = resolve(process.env.WORKSPACE_ROOT || resolve(ROOT, 'data/workspaces/default'))
 const harnessDataDir = resolve(ROOT, 'data/harness')
 
 // Intentionally strip LLM API keys from pod-agent's environment to enforce runtime/workspace separation
@@ -23,6 +23,7 @@ const podEnv = { ...process.env }
 delete podEnv.LLM_API_KEY
 delete podEnv.ANTHROPIC_API_KEY
 delete podEnv.OPENAI_API_KEY
+delete podEnv.DEEPSEEK_API_KEY
 delete podEnv.GEMINI_API_KEY
 delete podEnv.GOOGLE_API_KEY
 podEnv.POD_PORT = podPort
