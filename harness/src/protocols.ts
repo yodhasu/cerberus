@@ -104,18 +104,20 @@ export async function generateProtocolWithModel(opts: {
   relayConfig: RelayConfig
   description?: string
   sessionTrace?: string
-  availableSkills: Array<{ name: string; description: string }>
+  availableSkills: Array<{ name: string; description: string; content?: string }>
   signal?: AbortSignal
 }): Promise<Omit<ProtocolDef, 'id' | 'createdAt' | 'updatedAt'>> {
-  // Prefer Output Unit (gpt-6-luna) or Tier 2 (deepseek-flash) for fast structured JSON generation
-  const candidates = [opts.relayConfig.units.output, opts.relayConfig.units.tier2]
-  const chosen = candidates.find((u) => u.backend === 'provider-api' && resolveUnitApiKey(u))
-  if (!chosen) {
-    throw new Error('Configure an API key on Output Unit or Tier 2 in Settings to auto-generate protocols.')
+  // Try configured provider-api units in order (Output Unit first, then Tier 2, etc.)
+  const candidates = [
+    opts.relayConfig.units.output,
+    opts.relayConfig.units.tier2,
+    opts.relayConfig.units.tier1,
+    opts.relayConfig.units.tier3,
+  ].filter((u) => u.backend === 'provider-api' && Boolean(resolveUnitApiKey(u)))
+
+  if (candidates.length === 0) {
+    throw new Error('Configure a valid API key on Output Unit (OPENAI_API_KEY) or Tier 2 (DEEPSEEK_API_KEY) in Settings/.env to auto-generate protocols.')
   }
-  const provider: ProviderKind = chosen.provider ?? 'openai-responses'
-  const apiKey = resolveUnitApiKey(chosen)!
-  const baseUrl = chosen.baseUrl || defaultBaseUrlFor(provider)
 
   const systemPrompt = [
     'You design reusable Cerberus System Protocols (automated skill/workflow runners with structured UI inputs).',
@@ -132,11 +134,19 @@ export async function generateProtocolWithModel(opts: {
   ].join('\n')
 
   const skillsList = opts.availableSkills.length
-    ? `Available installed skills:\n${opts.availableSkills.map((s) => `- ${s.name}: ${s.description}`).join('\n')}`
+    ? `Available installed skills:\n${opts.availableSkills.slice(0, 60).map((s) => `- ${s.name}: ${s.description}`).join('\n')}`
     : 'Available installed skills: (none)'
+
+  const descLower = (opts.description || '').toLowerCase()
+  const referencedSkill = descLower
+    ? opts.availableSkills.find((s) => s.content && descLower.includes(s.name.toLowerCase()))
+    : undefined
 
   const userMsg = [
     skillsList,
+    referencedSkill?.content
+      ? `\nFull contents of referenced skill "${referencedSkill.name}":\n${referencedSkill.content.slice(0, 8000)}`
+      : '',
     opts.description ? `\nUser description of desired protocol:\n${opts.description}` : '',
     opts.sessionTrace ? `\nCompleted session trace to turn into a repeatable protocol:\n${opts.sessionTrace.slice(0, 6000)}` : '',
     '\nProduce the JSON protocol definition now.',
@@ -145,20 +155,35 @@ export async function generateProtocolWithModel(opts: {
     .join('\n')
 
   let text = ''
-  for await (const ev of streamProvider(
-    provider,
-    {
-      model: chosen.model,
-      baseUrl,
-      apiKey,
-      system: { staticPrefix: systemPrompt, dynamicSuffix: '', full: systemPrompt },
-      messages: [{ role: 'user', content: [{ type: 'text', text: userMsg }] }],
-      maxOutputTokens: 2048,
-      reasoningEffort: 'low',
-    },
-    opts.signal ?? new AbortController().signal,
-  )) {
-    if (ev.t === 'text_delta') text += ev.text
+  let lastErr: unknown
+  for (const chosen of candidates) {
+    const provider: ProviderKind = chosen.provider ?? 'openai-responses'
+    const apiKey = resolveUnitApiKey(chosen)!
+    const baseUrl = chosen.baseUrl || defaultBaseUrlFor(provider)
+    text = ''
+    try {
+      for await (const ev of streamProvider(
+        provider,
+        {
+          model: chosen.model,
+          baseUrl,
+          apiKey,
+          system: { staticPrefix: systemPrompt, dynamicSuffix: '', full: systemPrompt },
+          messages: [{ role: 'user', content: [{ type: 'text', text: userMsg }] }],
+          maxOutputTokens: 2048,
+          reasoningEffort: 'low',
+        },
+        opts.signal ?? new AbortController().signal,
+      )) {
+        if (ev.t === 'text_delta') text += ev.text
+      }
+      if (text.trim()) break
+    } catch (e) {
+      lastErr = e
+    }
+  }
+  if (!text.trim() && lastErr) {
+    throw lastErr
   }
 
   const cleaned = text

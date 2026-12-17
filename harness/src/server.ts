@@ -1078,7 +1078,8 @@ const server = createServer(async (req, res) => {
         fromSession?: boolean
         sessionId?: string
       }
-      const skills = await pod.skills().catch(() => [])
+      const health = await getPodHealthSafe()
+      const skills = await getMergedSkills(health)
       const trace = body.fromSession
         ? await relayLog.queryFormatted(body.sessionId || sessionId, { tail: 60, maxEntryChars: 400 })
         : undefined
@@ -1086,7 +1087,7 @@ const server = createServer(async (req, res) => {
         relayConfig,
         description: body.description,
         sessionTrace: trace,
-        availableSkills: skills.map((s) => ({ name: s.name, description: s.description })),
+        availableSkills: skills.map((s) => ({ name: s.name, description: s.description, content: s.content })),
       })
       const saved = await protocolStore.save(draft)
       return sendJson(res, 200, { ok: true, protocol: saved, protocols: await protocolStore.list() })

@@ -263,13 +263,38 @@ export function resolveUnitApiKey(unit: RelayUnitConfig): string | undefined {
   if (unit.apiKeyEnv && process.env[unit.apiKeyEnv]?.trim()) {
     return process.env[unit.apiKeyEnv]!.trim()
   }
-  if (unit.id === 'tier2') {
-    return process.env.DEEPSEEK_API_KEY?.trim() || process.env.LLM_API_KEY?.trim()
+
+  const provider = unit.provider ?? 'openai-chat'
+  const baseUrl = (unit.baseUrl || '').toLowerCase()
+  const model = (unit.model || '').toLowerCase()
+  const llmProvider = (process.env.LLM_PROVIDER || '').trim().toLowerCase()
+  const llmBase = (process.env.LLM_BASE_URL || '').trim().toLowerCase()
+  const llmKey = process.env.LLM_API_KEY?.trim()
+
+  const isDeepSeek = baseUrl.includes('deepseek') || model.includes('deepseek')
+  const isOpenAi = provider === 'openai-responses' || baseUrl.includes('api.openai.com')
+
+  if (isDeepSeek) {
+    if (process.env.DEEPSEEK_API_KEY?.trim()) return process.env.DEEPSEEK_API_KEY.trim()
+    if (llmKey && (llmBase.includes('deepseek') || llmProvider === 'openai-chat' || !llmProvider)) return llmKey
+    return undefined
   }
-  if (unit.id === 'output') {
-    return process.env.OPENAI_API_KEY?.trim() || process.env.LLM_API_KEY?.trim()
+  if (isOpenAi) {
+    if (process.env.OPENAI_API_KEY?.trim()) return process.env.OPENAI_API_KEY.trim()
+    if (llmKey && (llmProvider === 'openai-responses' || llmBase.includes('api.openai.com'))) return llmKey
+    return undefined
   }
-  return process.env.LLM_API_KEY?.trim()
+  if (provider === 'anthropic') {
+    if (process.env.ANTHROPIC_API_KEY?.trim()) return process.env.ANTHROPIC_API_KEY.trim()
+    if (llmKey && llmProvider === 'anthropic') return llmKey
+    return undefined
+  }
+  if (provider === 'gemini') {
+    if (process.env.GEMINI_API_KEY?.trim()) return process.env.GEMINI_API_KEY.trim()
+    if (llmKey && llmProvider === 'gemini') return llmKey
+    return undefined
+  }
+  return llmKey
 }
 
 export function buildTierSystemPrompt(
