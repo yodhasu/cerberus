@@ -57,7 +57,7 @@ const HARNESS_DATA_DIR = resolve(process.env.HARNESS_DATA_DIR || './data/harness
 const HARNESS_INTERNAL_URL = process.env.HARNESS_INTERNAL_URL || `http://127.0.0.1:${PORT}`
 const CLAUDE_CWD = join(HARNESS_DATA_DIR, 'claude-cwd')
 const PUBLIC_DIR = resolve(__dirname, '../public')
-const MAX_UPLOAD_BYTES = 150 * 1024 * 1024
+const MAX_UPLOAD_BYTES = Math.max(50, Number(process.env.MAX_UPLOAD_MB || 512)) * 1024 * 1024
 const MCP_BRIDGE_TOKEN = randomBytes(24).toString('hex')
 
 await mkdir(HARNESS_DATA_DIR, { recursive: true })

@@ -19,7 +19,7 @@ const ISOLATION_MODE = process.env.ISOLATION_MODE || 'local-process'
 const ALLOW_WORKSPACE_SWITCH =
   process.env.ALLOW_WORKSPACE_SWITCH === '1' ||
   (process.env.ALLOW_WORKSPACE_SWITCH !== '0' && (ISOLATION_MODE === 'local-process' || ISOLATION_MODE === 'smoke-test'))
-const MAX_BODY_BYTES = 150 * 1024 * 1024 // 150 MB for zip uploads
+const MAX_BODY_BYTES = Math.max(50, Number(process.env.MAX_UPLOAD_MB || 512)) * 1024 * 1024 // default 512 MB for zip uploads
 
 await mkdir(workspaceRoot, { recursive: true })
 

@@ -1074,27 +1074,74 @@ export function useCerberusBackend() {
     [refreshTree],
   )
 
+  const postFileWithProgress = useCallback(
+    (
+      url: string,
+      file: File,
+      onProgress?: (p: { phase: 'uploading' | 'processing'; loaded: number; total: number; pct: number }) => void,
+    ): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        const xhr = new XMLHttpRequest()
+        xhr.open('POST', url, true)
+        xhr.upload.onprogress = (ev) => {
+          const total = ev.lengthComputable && ev.total > 0 ? ev.total : file.size || 1
+          const loaded = Math.min(ev.loaded, total)
+          const pct = Math.min(100, Math.round((loaded / total) * 100))
+          onProgress?.({ phase: pct >= 100 ? 'processing' : 'uploading', loaded, total, pct })
+        }
+        xhr.upload.onload = () => {
+          onProgress?.({ phase: 'processing', loaded: file.size, total: file.size || 1, pct: 100 })
+        }
+        xhr.onload = () => {
+          let parsed: Record<string, unknown> = {}
+          try {
+            parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>
+          } catch {
+            parsed = { ok: false, error: xhr.responseText?.slice(0, 200) || `HTTP ${xhr.status}` }
+          }
+          if (xhr.status < 200 || xhr.status >= 300) {
+            resolve({
+              ...parsed,
+              ok: false,
+              error: typeof parsed.error === 'string' && parsed.error ? parsed.error : `Upload failed (HTTP ${xhr.status})`,
+            })
+          } else {
+            resolve(parsed)
+          }
+        }
+        xhr.onerror = () => resolve({ ok: false, error: 'Network error during upload (connection closed or timed out).' })
+        xhr.onabort = () => resolve({ ok: false, error: 'Upload aborted.' })
+        xhr.send(file)
+      }),
+    [],
+  )
+
   const uploadZip = useCallback(
-    async (file: File) => {
-      const res = await fetch('/api/workspace/upload-zip', { method: 'POST', body: file })
-      const data = await res.json()
-      await refreshTree()
+    async (
+      file: File,
+      onProgress?: (p: { phase: 'uploading' | 'processing'; loaded: number; total: number; pct: number }) => void,
+    ) => {
+      const data = await postFileWithProgress('/api/workspace/upload-zip', file, onProgress)
+      if (data.ok !== false) await refreshTree()
       return data
     },
-    [refreshTree],
+    [postFileWithProgress, refreshTree],
   )
 
   const uploadFile = useCallback(
-    async (file: File) => {
-      const res = await fetch(`/api/workspace/upload-file?path=${encodeURIComponent(file.name)}`, {
-        method: 'POST',
-        body: file,
-      })
-      const data = await res.json()
-      await refreshTree()
+    async (
+      file: File,
+      onProgress?: (p: { phase: 'uploading' | 'processing'; loaded: number; total: number; pct: number }) => void,
+    ) => {
+      const data = await postFileWithProgress(
+        `/api/workspace/upload-file?path=${encodeURIComponent(file.name)}`,
+        file,
+        onProgress,
+      )
+      if (data.ok !== false) await refreshTree()
       return data
     },
-    [refreshTree],
+    [postFileWithProgress, refreshTree],
   )
 
   const uploadAttachment = useCallback(

@@ -1,6 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Download, ExternalLink, Eye, FileCode, FilePlus, Folder, RefreshCw, Save, Upload } from 'lucide-react'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Eye,
+  FileCode,
+  FilePlus,
+  Folder,
+  Loader2,
+  RefreshCw,
+  Save,
+  Upload,
+  X,
+} from 'lucide-react'
 import { TreeNode, WorkspaceConfigData } from '../types/cerberus'
+
+interface UploadProgress {
+  phase: 'uploading' | 'processing'
+  loaded: number
+  total: number
+  pct: number
+}
 
 interface FilesViewProps {
   tree: TreeNode[]
@@ -10,8 +31,8 @@ interface FilesViewProps {
   onSelectPath: (path: string) => void
   onReadFile: (path: string) => Promise<{ output: string; isError?: boolean }>
   onWriteFile: (path: string, content: string) => Promise<{ output?: string; isError?: boolean; ok?: boolean; error?: string }>
-  onUploadZip: (file: File) => Promise<unknown>
-  onUploadFile: (file: File) => Promise<unknown>
+  onUploadZip: (file: File, onProgress?: (p: UploadProgress) => void) => Promise<Record<string, unknown>>
+  onUploadFile: (file: File, onProgress?: (p: UploadProgress) => void) => Promise<Record<string, unknown>>
   onRefreshTree: () => void
   onOpenSettings: () => void
 }
@@ -96,8 +117,85 @@ export function FilesView({
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview')
   const [status, setStatus] = useState<'ready' | 'loading' | 'dirty' | 'saving' | 'saved' | 'error'>('ready')
   const [statusMsg, setStatusMsg] = useState('Select a file')
+  const [uploadState, setUploadState] = useState<{
+    kind: 'zip' | 'file'
+    fileName: string
+    state: 'uploading' | 'processing' | 'done' | 'error'
+    pct: number
+    loaded: number
+    total: number
+    message: string
+  } | null>(null)
   const zipInputRef = useRef<HTMLInputElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const fmtMb = (b: number) => (b >= 1024 * 1024 ? `${(b / (1024 * 1024)).toFixed(1)} MB` : `${(b / 1024).toFixed(1)} KB`)
+
+  const runUpload = async (uploadKind: 'zip' | 'file', file: File) => {
+    setUploadState({
+      kind: uploadKind,
+      fileName: file.name,
+      state: 'uploading',
+      pct: 0,
+      loaded: 0,
+      total: file.size || 1,
+      message: `Uploading ${file.name} (${fmtMb(file.size)})...`,
+    })
+    try {
+      const handler = uploadKind === 'zip' ? onUploadZip : onUploadFile
+      const res = await handler(file, (p) => {
+        setUploadState({
+          kind: uploadKind,
+          fileName: file.name,
+          state: p.phase,
+          pct: p.pct,
+          loaded: p.loaded,
+          total: p.total,
+          message:
+            p.phase === 'processing'
+              ? uploadKind === 'zip'
+                ? `Uploaded ${file.name} — extracting into /workspace...`
+                : `Saving ${file.name} to /workspace...`
+              : `Uploading ${file.name}: ${fmtMb(p.loaded)} / ${fmtMb(p.total)} (${p.pct}%)`,
+        })
+      })
+      if (res && res.ok !== false) {
+        const detail =
+          uploadKind === 'zip' && typeof res.extractedFiles === 'number'
+            ? `Extracted ${res.extractedFiles} files (${fmtMb(Number(res.totalBytes || 0))})`
+            : `Saved ${String(res.path || file.name)} (${fmtMb(Number(res.bytes || file.size))})`
+        setUploadState({
+          kind: uploadKind,
+          fileName: file.name,
+          state: 'done',
+          pct: 100,
+          loaded: file.size,
+          total: file.size || 1,
+          message: detail,
+        })
+      } else {
+        setUploadState({
+          kind: uploadKind,
+          fileName: file.name,
+          state: 'error',
+          pct: 0,
+          loaded: 0,
+          total: file.size || 1,
+          message: typeof res?.error === 'string' ? res.error : `Upload failed for ${file.name}`,
+        })
+      }
+    } catch (e) {
+      setUploadState({
+        kind: uploadKind,
+        fileName: file.name,
+        state: 'error',
+        pct: 0,
+        loaded: 0,
+        total: file.size || 1,
+        message: e instanceof Error ? e.message : String(e),
+      })
+    }
+  }
 
   const kind = detectFileKind(pathInput)
   const rawUrl = pathInput.trim() ? `/api/files/raw?path=${encodeURIComponent(pathInput.trim())}` : ''
@@ -167,12 +265,22 @@ export function FilesView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <input ref={zipInputRef} type="file" accept=".zip" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void onUploadZip(f); e.target.value = '' }} />
-          <input ref={fileInputRef} type="file" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void onUploadFile(f); e.target.value = '' }} />
-          <button type="button" onClick={() => zipInputRef.current?.click()} className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] bg-[#0B0E13] text-[#C4CDD8] hover:border-[#FF7A1A] flex items-center gap-1 cursor-pointer">
+          <input ref={zipInputRef} type="file" accept=".zip" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void runUpload('zip', f); e.target.value = '' }} />
+          <input ref={fileInputRef} type="file" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void runUpload('file', f); e.target.value = '' }} />
+          <button
+            type="button"
+            disabled={uploadState?.state === 'uploading' || uploadState?.state === 'processing'}
+            onClick={() => zipInputRef.current?.click()}
+            className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] bg-[#0B0E13] text-[#C4CDD8] hover:border-[#FF7A1A] disabled:opacity-50 flex items-center gap-1 cursor-pointer"
+          >
             <Upload className="w-3 h-3" /><span>.zip</span>
           </button>
-          <button type="button" onClick={() => fileInputRef.current?.click()} className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] bg-[#0B0E13] text-[#C4CDD8] hover:border-[#FF7A1A] flex items-center gap-1 cursor-pointer">
+          <button
+            type="button"
+            disabled={uploadState?.state === 'uploading' || uploadState?.state === 'processing'}
+            onClick={() => fileInputRef.current?.click()}
+            className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] bg-[#0B0E13] text-[#C4CDD8] hover:border-[#FF7A1A] disabled:opacity-50 flex items-center gap-1 cursor-pointer"
+          >
             <FilePlus className="w-3 h-3" /><span>Upload</span>
           </button>
           <button type="button" onClick={() => { window.location.href = '/api/workspace/export' }} className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] bg-[#0B0E13] text-[#C4CDD8] hover:border-[#FF7A1A] flex items-center gap-1 cursor-pointer">
@@ -183,6 +291,51 @@ export function FilesView({
           </button>
         </div>
       </div>
+
+      {uploadState && (
+        <div
+          className={`px-3 py-2 border-b text-[11px] font-mono-tabular shrink-0 space-y-1.5 ${
+            uploadState.state === 'error'
+              ? 'border-[#FF3B3B]/60 bg-[#1F0707] text-[#FF8A8A]'
+              : uploadState.state === 'done'
+                ? 'border-[#22E58B]/50 bg-[#051C12] text-[#52F5A8]'
+                : 'border-[#38BDF8]/50 bg-[#061926] text-[#7CE8FF]'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {uploadState.state === 'error' ? (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#FF3B3B]" />
+              ) : uploadState.state === 'done' ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-[#22E58B]" />
+              ) : (
+                <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[#5CE1FF]" />
+              )}
+              <span className="truncate">{uploadState.message}</span>
+            </div>
+            {(uploadState.state === 'done' || uploadState.state === 'error') && (
+              <button
+                type="button"
+                onClick={() => setUploadState(null)}
+                className="p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+                title="Dismiss"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          {(uploadState.state === 'uploading' || uploadState.state === 'processing') && (
+            <div className="w-full h-1.5 bg-[#0D1117] border border-[#1E2633] overflow-hidden">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  uploadState.state === 'processing' ? 'bg-[#38BDF8] animate-pulse w-full' : 'bg-[#FF7A1A]'
+                }`}
+                style={uploadState.state === 'uploading' ? { width: `${uploadState.pct}%` } : undefined}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[240px_1fr] overflow-hidden">
         <div className="border-b md:border-b-0 md:border-r border-[#1E2633] bg-[#090B0F] overflow-y-auto py-1.5 max-h-[180px] md:max-h-none">
