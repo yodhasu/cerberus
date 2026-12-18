@@ -1,7 +1,12 @@
 # Overlay for OCI / Linux hosts with gVisor (runsc) installed:
 #   docker compose -f docker-compose.yml -f docker-compose.gvisor.yml up -d --build
+# Note: gVisor's netstack breaks Docker's embedded 127.0.0.11 DNS DNAT on user-defined
+# bridge networks after container recreates, so pod-default mounts explicit 1.1.1.1/8.8.8.8
+# resolv.conf while harness (runc) continues resolving pod-default via Docker DNS.
 services:
   pod-default:
     runtime: runsc
     environment:
       ISOLATION_MODE: gvisor
+    volumes:
+      - ./deploy/pod-resolv.conf:/etc/resolv.conf:ro
