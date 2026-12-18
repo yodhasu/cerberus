@@ -18,6 +18,9 @@ services:
       - pod-home-default:/home/workspace
     networks:
       - internal
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -50,6 +53,9 @@ services:
       - harness-data:/data/harness
     networks:
       - internal
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
 
 volumes:
   workspace-default:
