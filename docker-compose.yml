@@ -15,6 +15,7 @@ services:
       ISOLATION_MODE: docker
     volumes:
       - workspace-default:/workspace
+      - pod-home-default:/home/workspace
     networks:
       - internal
     security_opt:
@@ -52,6 +53,7 @@ services:
 
 volumes:
   workspace-default:
+  pod-home-default:
   harness-data:
 
 networks:
