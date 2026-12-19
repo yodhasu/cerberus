@@ -8,11 +8,14 @@ import {
   ClaudeAuthStatus,
   EngineConnectorSummary,
   EngineMode,
+  LiveVisualState,
   McpServerSummary,
   PodStatus,
+  PreloadCheckItem,
   ProviderCredits,
   RelaySettingsData,
   RelayTurn,
+  ReportEntry,
   SessionStats,
   SessionSummary,
   TerminalLine,
@@ -133,6 +136,16 @@ export function useCerberusBackend() {
   const [workspaceConfig, setWorkspaceConfig] = useState<WorkspaceConfigData | null>(null)
   const [tree, setTree] = useState<TreeNode[]>([])
   const [treeStats, setTreeStats] = useState({ fileCount: 0, totalBytes: 0 })
+  const [reports, setReports] = useState<ReportEntry[]>([])
+  const [preloadChecks, setPreloadChecks] = useState<PreloadCheckItem[]>([
+    { id: 'ui-files', label: 'UI FILES', status: 'pending', detail: 'Waiting...' },
+    { id: 'ui-reports', label: 'UI REPORTS', status: 'pending', detail: 'Waiting...' },
+    { id: 'ui-sessions', label: 'UI SESSIONS', status: 'pending', detail: 'Waiting...' },
+    { id: 'ui-mcp', label: 'UI MCP', status: 'pending', detail: 'Waiting...' },
+    { id: 'ui-plugins', label: 'UI PLUGINS', status: 'pending', detail: 'Waiting...' },
+    { id: 'ui-skills', label: 'UI SKILLS', status: 'pending', detail: 'Waiting...' },
+  ])
+  const [preloadReady, setPreloadReady] = useState(false)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
 
   const [brains, setBrains] = useState<Record<BrainId, BrainUnit>>(createInitialBrains)
@@ -171,9 +184,21 @@ export function useCerberusBackend() {
     setTerminalLines((prev) => [...prev.slice(-199), { id: makeUid('term'), kind, text, timestamp: nowStamp() }])
   }, [])
 
+  const mergeSubdirChildren = useCallback((nodes: TreeNode[], targetPath: string, children: TreeNode[]): TreeNode[] => {
+    return nodes.map((n) => {
+      if (n.path === targetPath && n.type === 'dir') {
+        return { ...n, children, hasChildren: children.length > 0 }
+      }
+      if (n.children && targetPath.startsWith(`${n.path}/`)) {
+        return { ...n, children: mergeSubdirChildren(n.children, targetPath, children) }
+      }
+      return n
+    })
+  }, [])
+
   const refreshTree = useCallback(async () => {
     try {
-      const res = await fetch('/api/files/tree')
+      const res = await fetch('/api/files/tree?depth=2')
       const data = await res.json()
       if (data.ok) {
         setTree(data.tree || [])
@@ -181,6 +206,33 @@ export function useCerberusBackend() {
       }
     } catch {
       // ignore offline pod
+    }
+  }, [])
+
+  const loadTreeSubdir = useCallback(
+    async (subPath: string) => {
+      try {
+        const res = await fetch(`/api/files/tree?depth=2&path=${encodeURIComponent(subPath)}`)
+        const data = await res.json()
+        if (data.ok && Array.isArray(data.tree)) {
+          setTree((prev) => mergeSubdirChildren(prev, subPath, data.tree as TreeNode[]))
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [mergeSubdirChildren],
+  )
+
+  const refreshReports = useCallback(async () => {
+    try {
+      const res = await fetch('/api/reports')
+      const data = await res.json()
+      if (data.ok && Array.isArray(data.reports)) {
+        setReports(data.reports as ReportEntry[])
+      }
+    } catch {
+      // ignore
     }
   }, [])
 
@@ -435,16 +487,57 @@ export function useCerberusBackend() {
     }
   }, [])
 
+  const setPreloadItem = useCallback((id: string, status: PreloadCheckItem['status'], detail: string) => {
+    setPreloadChecks((prev) => prev.map((item) => (item.id === id ? { ...item, status, detail } : item)))
+  }, [])
+
   const refreshAll = useCallback(async () => {
+    setPreloadReady(false)
+    setPreloadChecks((prev) => prev.map((item) => ({ ...item, status: 'running', detail: 'Preloading...' })))
     await Promise.all([refreshStatus(), refreshBoot()])
-    await Promise.all([
+    await Promise.allSettled([
       refreshRelaySettings(),
       refreshWorkspaceConfig(),
-      refreshTree(),
-      refreshSessions(),
+      refreshTree().then(() => setPreloadItem('ui-files', 'ok', 'Workspace tree ready')),
+      refreshReports().then(() => setPreloadItem('ui-reports', 'ok', 'Reports indexed')),
+      refreshSessions().then(() => setPreloadItem('ui-sessions', 'ok', 'Sessions synced')),
       refreshCredits(),
+      fetch('/api/mcp')
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.ok) {
+            setMcpServers(d.servers || [])
+            setEngineConnectors(d.engineConnectors || [])
+            setPreloadItem('ui-mcp', 'ok', `${(d.servers || []).length} MCP`)
+          } else {
+            setPreloadItem('ui-mcp', 'warn', 'Partial')
+          }
+        })
+        .catch(() => setPreloadItem('ui-mcp', 'warn', 'Offline')),
+      fetch('/api/plugins')
+        .then((r) => r.json())
+        .then((d) => setPreloadItem('ui-plugins', d?.ok ? 'ok' : 'warn', `${(d?.plugins || []).length} plugins`))
+        .catch(() => setPreloadItem('ui-plugins', 'warn', 'Offline')),
+      fetch('/api/skills?metaOnly=1')
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.ok && Array.isArray(d.skills)) setSkillsCount(d.skills.length)
+          setPreloadItem('ui-skills', d?.ok ? 'ok' : 'warn', `${(d?.skills || []).length} skills`)
+        })
+        .catch(() => setPreloadItem('ui-skills', 'warn', 'Offline')),
     ])
-  }, [refreshStatus, refreshBoot, refreshRelaySettings, refreshWorkspaceConfig, refreshTree, refreshSessions, refreshCredits])
+    setPreloadReady(true)
+  }, [
+    refreshStatus,
+    refreshBoot,
+    refreshRelaySettings,
+    refreshWorkspaceConfig,
+    refreshTree,
+    refreshReports,
+    refreshSessions,
+    refreshCredits,
+    setPreloadItem,
+  ])
 
   // Live elapsed timer tick for any working brain
   useEffect(() => {
@@ -498,6 +591,49 @@ export function useCerberusBackend() {
           if (typeof ev.engine === 'string') setEngine(ev.engine as EngineMode)
           if (typeof ev.running === 'boolean') setRunning(ev.running)
           if (ev.stats) setStats(ev.stats as SessionStats)
+          const live = ev.liveState as LiveVisualState | null | undefined
+          if (ev.running && live) {
+            setRelayPhase(live.relayPhase || 'brains_running')
+            if (live.activeBusEdge && live.activeBusEdge.includes('->')) {
+              const [from, to] = live.activeBusEdge.split('->')
+              if (from && to && from !== 'output' && to !== 'output') {
+                setActiveBusEdge({ from: from as BrainId, to: to as BrainId })
+              } else {
+                setActiveBusEdge(null)
+              }
+            } else {
+              setActiveBusEdge(null)
+            }
+            const activeBrain =
+              live.activeBrain === 'cerberus-1' || live.activeBrain === 'cerberus-2' || live.activeBrain === 'cerberus-3'
+                ? live.activeBrain
+                : 'cerberus-1'
+            activeBrainRef.current = activeBrain
+            if (live.turnId) activeTurnIdRef.current = live.turnId.slice(0, 8)
+            setBrains((prev) => ({
+              'cerberus-1': {
+                ...prev['cerberus-1'],
+                status: activeBrain === 'cerberus-1' ? 'working' : 'standby',
+                startedAt: activeBrain === 'cerberus-1' ? live.updatedAt || Date.now() : null,
+                activeAction: activeBrain === 'cerberus-1' ? live.activeAction || 'Working...' : 'Standby',
+                currentToolCall: activeBrain === 'cerberus-1' ? live.currentToolCall || undefined : undefined,
+              },
+              'cerberus-2': {
+                ...prev['cerberus-2'],
+                status: activeBrain === 'cerberus-2' ? 'working' : 'standby',
+                startedAt: activeBrain === 'cerberus-2' ? live.updatedAt || Date.now() : null,
+                activeAction: activeBrain === 'cerberus-2' ? live.activeAction || 'Working...' : 'Standby',
+                currentToolCall: activeBrain === 'cerberus-2' ? live.currentToolCall || undefined : undefined,
+              },
+              'cerberus-3': {
+                ...prev['cerberus-3'],
+                status: activeBrain === 'cerberus-3' ? 'working' : 'standby',
+                startedAt: activeBrain === 'cerberus-3' ? live.updatedAt || Date.now() : null,
+                activeAction: activeBrain === 'cerberus-3' ? live.activeAction || 'Working...' : 'Standby',
+                currentToolCall: activeBrain === 'cerberus-3' ? live.currentToolCall || undefined : undefined,
+              },
+            }))
+          }
           return
         }
 
@@ -1202,6 +1338,26 @@ export function useCerberusBackend() {
 
   const flatFiles = useMemo(() => flattenTreeFiles(tree), [tree])
 
+  const deleteSession = useCallback(
+    async (id: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(`/api/sessions?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+        const data = await res.json()
+        if (!data.ok) return { ok: false, error: data.error || 'Delete failed' }
+        if (Array.isArray(data.sessions)) setSessions(data.sessions)
+        if (data.switched && typeof data.activeSessionId === 'string') {
+          setSessionId(data.activeSessionId)
+          if (data.stats) setStats(data.stats as SessionStats)
+          await refreshStatus()
+        }
+        return { ok: true }
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    },
+    [refreshStatus],
+  )
+
   return {
     wsConnected,
     sessionId,
@@ -1213,6 +1369,8 @@ export function useCerberusBackend() {
     mcpServers,
     engineConnectors,
     bootState,
+    preloadChecks,
+    preloadReady,
     recheckBoot,
     stats,
     credits,
@@ -1220,6 +1378,7 @@ export function useCerberusBackend() {
     workspaceConfig,
     tree,
     flatFiles,
+    reports,
     treeStats,
     sessions,
     brains,
@@ -1234,6 +1393,7 @@ export function useCerberusBackend() {
     abortTurn,
     resetSession,
     switchSession,
+    deleteSession,
     switchEngine,
     prewarmStandbys,
     saveRelaySettings,
@@ -1248,6 +1408,8 @@ export function useCerberusBackend() {
     claudeLogin,
     refreshAll,
     refreshTree,
+    loadTreeSubdir,
+    refreshReports,
     refreshRelaySettings,
     refreshWorkspaceConfig,
   }

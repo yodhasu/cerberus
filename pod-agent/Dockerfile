@@ -9,7 +9,7 @@ ENV PLAYWRIGHT_MCP_BROWSER=chromium
 ENV NODE_PATH=/usr/local/lib/node_modules
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash git curl ca-certificates ripgrep python3 python3-pip \
+    bash git curl ca-certificates ripgrep python3 python3-pip procps file \
   && npm install -g @playwright/cli@latest playwright \
   && npx playwright install --with-deps chromium \
   && chmod -R a+rX /ms-playwright \

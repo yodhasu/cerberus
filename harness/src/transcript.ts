@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { appendFile, mkdir, readdir, readFile, stat } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { sanitizeMessagesForProvider, type CanonicalContentBlock, type CanonicalMessage, type ProviderKind } from './providers/types.ts'
@@ -120,6 +120,11 @@ export class SharedTranscriptStore {
       })
     }
     return out.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    const file = this.filePath(sessionId)
+    await rm(file, { force: true }).catch(() => undefined)
   }
 
   toCanonicalMessages(records: TranscriptRecord[], targetProvider: ProviderKind): CanonicalMessage[] {

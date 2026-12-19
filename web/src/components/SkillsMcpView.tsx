@@ -19,6 +19,7 @@ import {
   McpServerSummary,
   PodSkillInfo,
 } from '../types/cerberus'
+import { SplitPane } from './SplitPane'
 
 interface SkillsMcpViewProps {
   liveServers?: McpServerSummary[]
@@ -34,6 +35,7 @@ export function SkillsMcpView({ liveServers, liveConnectors }: SkillsMcpViewProp
   const [skills, setSkills] = useState<PodSkillInfo[]>([])
   const [plugins, setPlugins] = useState<ClaudePluginInfo[]>([])
   const [selectedSkill, setSelectedSkill] = useState<PodSkillInfo | null>(null)
+  const [loadingSkillContent, setLoadingSkillContent] = useState(false)
   const [mcpServers, setMcpServers] = useState<McpServerSummary[]>(liveServers ?? [])
   const [engineConnectors, setEngineConnectors] = useState<EngineConnectorSummary[]>(liveConnectors ?? [])
   const [mcpConfigPath, setMcpConfigPath] = useState('')
@@ -56,17 +58,36 @@ export function SkillsMcpView({ liveServers, liveConnectors }: SkillsMcpViewProp
     if (liveConnectors) setEngineConnectors(liveConnectors)
   }, [liveConnectors])
 
+  const selectSkill = async (skill: PodSkillInfo) => {
+    setSelectedSkill(skill)
+    if (skill.content) return
+    setLoadingSkillContent(true)
+    try {
+      const qs = new URLSearchParams({ name: skill.name, path: skill.path })
+      const res = await fetch(`/api/skills/content?${qs.toString()}`).then((r) => r.json())
+      if (res.ok && res.skill) {
+        const full = res.skill as PodSkillInfo
+        setSkills((prev) => prev.map((s) => (s.path === full.path && s.name === full.name ? full : s)))
+        setSelectedSkill(full)
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingSkillContent(false)
+    }
+  }
+
   const loadAll = async () => {
     try {
       const [skRes, plRes, mcpRes] = await Promise.all([
-        fetch('/api/skills').then((r) => r.json()),
+        fetch('/api/skills?metaOnly=1').then((r) => r.json()),
         fetch('/api/plugins').then((r) => r.json()).catch(() => ({ ok: false })),
         fetch('/api/mcp').then((r) => r.json()),
       ])
       if (skRes.ok) {
         const list = (skRes.skills || []) as PodSkillInfo[]
         setSkills(list)
-        if (!selectedSkill && list.length > 0) setSelectedSkill(list[0]!)
+        if (!selectedSkill && list.length > 0) void selectSkill(list[0]!)
       }
       if (plRes.ok) {
         setPlugins((plRes.plugins || []) as ClaudePluginInfo[])
@@ -297,60 +318,72 @@ export function SkillsMcpView({ liveServers, liveConnectors }: SkillsMcpViewProp
       </div>
 
       {tab === 'skills' ? (
-        <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[260px_1fr] overflow-hidden">
-          <div className="border-b md:border-b-0 md:border-r border-[#1E2633] bg-[#0A0D12] overflow-y-auto divide-y divide-[#151B24]">
-            {skills.length === 0 ? (
-              <div className="p-4 text-xs font-mono-tabular text-[#677284]">
-                No skills found in `/workspace/**/.claude/skills`, installed plugins, or `~/.claude/skills`.
-              </div>
-            ) : (
-              skills.map((s) => (
-                <button
-                  key={`${s.scope}-${s.name}`}
-                  type="button"
-                  onClick={() => setSelectedSkill(s)}
-                  className={`w-full px-3 py-2.5 text-left cursor-pointer ${
-                    selectedSkill?.name === s.name
-                      ? 'bg-[#1D0F05] border-l-2 border-[#FF7A1A]'
-                      : 'hover:bg-[#10141C]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs font-mono-tabular">
-                    <span className="text-[#E6EAF0] font-bold truncate">{s.name}</span>
-                    <span
-                      className={`text-[9.5px] px-1.5 py-0.5 border shrink-0 ${
-                        s.scope === 'plugin'
-                          ? 'border-[#FF7A1A]/60 text-[#FF9E4F]'
-                          : s.scope === 'global'
-                            ? 'border-[#38BDF8]/50 text-[#7CE8FF]'
-                            : 'border-[#22E58B]/50 text-[#52F5A8]'
-                      }`}
-                    >
-                      {(s.scope || 'workspace').toUpperCase()}
-                    </span>
-                  </div>
-                  <div className="text-[10.5px] text-[#8E98A8] truncate mt-0.5">{s.description}</div>
-                </button>
-              ))
-            )}
-          </div>
-
-          <div className="flex-1 min-h-0 overflow-y-auto p-4 bg-[#050505]">
-            {selectedSkill ? (
-              <div className="space-y-3">
-                <div className="pb-2 border-b border-[#1E2633]">
-                  <div className="font-display text-sm font-bold text-[#FF9E4F]">{selectedSkill.name}</div>
-                  <div className="text-[11px] font-mono-tabular text-[#677284] mt-0.5">{selectedSkill.path}</div>
+        <SplitPane
+          storageKey="cerberus:split:skills"
+          defaultLeftPx={260}
+          minLeftPx={170}
+          maxLeftPx={520}
+          leftClassName="bg-[#0A0D12]"
+          left={
+            <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#151B24]">
+              {skills.length === 0 ? (
+                <div className="p-4 text-xs font-mono-tabular text-[#677284]">
+                  No skills found in `/workspace/**/.claude/skills`, installed plugins, or `~/.claude/skills`.
                 </div>
-                <pre className="font-mono-tabular text-xs text-[#D4DCE6] whitespace-pre-wrap break-words leading-relaxed">
-                  {selectedSkill.content}
-                </pre>
-              </div>
-            ) : (
-              <div className="text-xs font-mono-tabular text-[#677284]">Select a skill to inspect its SKILL.md.</div>
-            )}
-          </div>
-        </div>
+              ) : (
+                skills.map((s) => (
+                  <button
+                    key={`${s.scope}-${s.name}`}
+                    type="button"
+                    onClick={() => void selectSkill(s)}
+                    className={`w-full px-3 py-2.5 text-left cursor-pointer ${
+                      selectedSkill?.name === s.name
+                        ? 'bg-[#1D0F05] border-l-2 border-[#FF7A1A]'
+                        : 'hover:bg-[#10141C]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-mono-tabular">
+                      <span className="text-[#E6EAF0] font-bold truncate">{s.name}</span>
+                      <span
+                        className={`text-[9.5px] px-1.5 py-0.5 border shrink-0 ${
+                          s.scope === 'plugin'
+                            ? 'border-[#FF7A1A]/60 text-[#FF9E4F]'
+                            : s.scope === 'global'
+                              ? 'border-[#38BDF8]/50 text-[#7CE8FF]'
+                              : 'border-[#22E58B]/50 text-[#52F5A8]'
+                        }`}
+                      >
+                        {(s.scope || 'workspace').toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-[#8E98A8] truncate mt-0.5">{s.description}</div>
+                  </button>
+                ))
+              )}
+            </div>
+          }
+          right={
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 bg-[#050505]">
+              {selectedSkill ? (
+                <div className="space-y-3">
+                  <div className="pb-2 border-b border-[#1E2633]">
+                    <div className="font-display text-sm font-bold text-[#FF9E4F]">{selectedSkill.name}</div>
+                    <div className="text-[11px] font-mono-tabular text-[#677284] mt-0.5">{selectedSkill.path}</div>
+                  </div>
+                  {loadingSkillContent ? (
+                    <div className="text-xs font-mono-tabular text-[#8E98A8]">Loading SKILL.md...</div>
+                  ) : (
+                    <pre className="font-mono-tabular text-xs text-[#D4DCE6] whitespace-pre-wrap break-words leading-relaxed">
+                      {selectedSkill.content}
+                    </pre>
+                  )}
+                </div>
+              ) : (
+                <div className="text-xs font-mono-tabular text-[#677284]">Select a skill to inspect its SKILL.md.</div>
+              )}
+            </div>
+          }
+        />
       ) : tab === 'plugins' ? (
         <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border border-[#1E2633] bg-[#0A0D12] text-[11px] font-mono-tabular">

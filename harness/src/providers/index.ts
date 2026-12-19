@@ -48,6 +48,27 @@ export function resolveApiKeyForProvider(kind: ProviderKind): string | undefined
   }
 }
 
+function sanitizeSurrogates(str: string): string {
+  // Node 20+ has String.prototype.toWellFormed; fallback regex guards older runtimes
+  if (typeof (str as unknown as { toWellFormed?: () => string }).toWellFormed === 'function') {
+    return (str as unknown as { toWellFormed: () => string }).toWellFormed()
+  }
+  return str.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+}
+
+function sanitizeJsonValue(val: unknown): unknown {
+  if (typeof val === 'string') return sanitizeSurrogates(val)
+  if (Array.isArray(val)) return val.map(sanitizeJsonValue)
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) out[sanitizeSurrogates(k)] = sanitizeJsonValue(v)
+    }
+    return out
+  }
+  return val
+}
+
 export async function* streamProvider(
   kind: ProviderKind,
   req: ProviderRequest,
@@ -65,7 +86,7 @@ export async function* streamProvider(
     res = await fetch(built.url, {
       method: built.method,
       headers: built.headers,
-      body: JSON.stringify(built.body),
+      body: JSON.stringify(sanitizeJsonValue(built.body)),
       signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
     })
   } catch (e) {

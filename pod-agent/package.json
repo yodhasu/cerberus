@@ -8,10 +8,12 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
-    "fflate": "^0.8.2"
+    "fflate": "^0.8.2",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.2",
     "typescript": "^5.9.3"
   }
 }

@@ -1,20 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { BootSequence } from './components/BootSequence'
-import { FilesView } from './components/FilesView'
 import { InputWindow } from './components/InputWindow'
 import { MonitorView } from './components/MonitorView'
 import { NaviWindow } from './components/NaviWindow'
 import { OutputPanel } from './components/OutputPanel'
-import { ProtocolView } from './components/ProtocolView'
-import { ReportsView } from './components/ReportsView'
 import { SessionsView } from './components/SessionsView'
-import { SettingsView } from './components/SettingsView'
-import { SkillsMcpView } from './components/SkillsMcpView'
-import { TelemetryView } from './components/TelemetryView'
-import { TerminalView } from './components/TerminalView'
 import { TracePanel } from './components/TracePanel'
 import { useCerberusBackend } from './hooks/useCerberusBackend'
 import { BrainId, PopupId } from './types/cerberus'
+
+const FilesView = lazy(() => import('./components/FilesView').then((m) => ({ default: m.FilesView })))
+const ProtocolView = lazy(() => import('./components/ProtocolView').then((m) => ({ default: m.ProtocolView })))
+const ReportsView = lazy(() => import('./components/ReportsView').then((m) => ({ default: m.ReportsView })))
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
+const SkillsMcpView = lazy(() => import('./components/SkillsMcpView').then((m) => ({ default: m.SkillsMcpView })))
+const TelemetryView = lazy(() => import('./components/TelemetryView').then((m) => ({ default: m.TelemetryView })))
+const TerminalView = lazy(() => import('./components/TerminalView').then((m) => ({ default: m.TerminalView })))
+
+const POPUP_FALLBACK = (
+  <div className="flex-1 flex items-center justify-center bg-[#06080B] text-xs font-mono-tabular text-[#8E98A8]">
+    Loading module...
+  </div>
+)
 
 export default function App() {
   const backend = useCerberusBackend()
@@ -156,6 +163,8 @@ export default function App() {
       {!bootDismissed && (
         <BootSequence
           boot={backend.bootState}
+          preloadChecks={backend.preloadChecks}
+          preloadReady={backend.preloadReady}
           onComplete={handleBootComplete}
           onRetry={() => void backend.recheckBoot()}
         />
@@ -236,14 +245,16 @@ export default function App() {
         onFocus={openOrFocusPopup}
         onClose={closePopup}
       >
-        <ProtocolView
-          sessionId={backend.sessionId}
-          podConnected={backend.pod.connected}
-          running={backend.running}
-          onUploadAttachment={backend.uploadAttachment}
-          onDispatch={(text) => void backend.dispatchDirective(text)}
-          onCloseAfterRun={() => closePopup('protocol')}
-        />
+        <Suspense fallback={POPUP_FALLBACK}>
+          <ProtocolView
+            sessionId={backend.sessionId}
+            podConnected={backend.pod.connected}
+            running={backend.running}
+            onUploadAttachment={backend.uploadAttachment}
+            onDispatch={(text) => void backend.dispatchDirective(text)}
+            onCloseAfterRun={() => closePopup('protocol')}
+          />
+        </Suspense>
       </NaviWindow>
 
       {/* COPLAND OS POPUP: Skills & MCP Config (#4) */}
@@ -261,7 +272,9 @@ export default function App() {
         onFocus={openOrFocusPopup}
         onClose={closePopup}
       >
-        <SkillsMcpView liveServers={backend.mcpServers} liveConnectors={backend.engineConnectors} />
+        <Suspense fallback={POPUP_FALLBACK}>
+          <SkillsMcpView liveServers={backend.mcpServers} liveConnectors={backend.engineConnectors} />
+        </Suspense>
       </NaviWindow>
 
       {/* COPLAND OS POPUP: NAVI Live Trace Inspector */}
@@ -328,20 +341,22 @@ export default function App() {
         onFocus={openOrFocusPopup}
         onClose={closePopup}
       >
-        <TelemetryView
-          sessionId={backend.sessionId}
-          engine={backend.engine}
-          pod={backend.pod}
-          claudeAuth={backend.claudeAuth}
-          stats={backend.stats}
-          credits={backend.credits}
-          guardStats={backend.guardStats}
-          relaySettings={backend.relaySettings}
-          workspaceConfig={backend.workspaceConfig}
-          brains={backend.brains}
-          onOpenSettings={() => openOrFocusPopup('settings')}
-          onPrewarm={() => void backend.prewarmStandbys()}
-        />
+        <Suspense fallback={POPUP_FALLBACK}>
+          <TelemetryView
+            sessionId={backend.sessionId}
+            engine={backend.engine}
+            pod={backend.pod}
+            claudeAuth={backend.claudeAuth}
+            stats={backend.stats}
+            credits={backend.credits}
+            guardStats={backend.guardStats}
+            relaySettings={backend.relaySettings}
+            workspaceConfig={backend.workspaceConfig}
+            brains={backend.brains}
+            onOpenSettings={() => openOrFocusPopup('settings')}
+            onPrewarm={() => void backend.prewarmStandbys()}
+          />
+        </Suspense>
       </NaviWindow>
 
       {/* COPLAND OS POPUP: Workspace Files + Binary/PDF/Slide Viewer (#1) */}
@@ -359,19 +374,22 @@ export default function App() {
         onFocus={openOrFocusPopup}
         onClose={closePopup}
       >
-        <FilesView
-          tree={backend.tree}
-          treeStats={backend.treeStats}
-          workspaceConfig={backend.workspaceConfig}
-          selectedPath={selectedFilePath}
-          onSelectPath={setSelectedFilePath}
-          onReadFile={backend.readFile}
-          onWriteFile={backend.writeFile}
-          onUploadZip={backend.uploadZip}
-          onUploadFile={backend.uploadFile}
-          onRefreshTree={() => void backend.refreshTree()}
-          onOpenSettings={() => openOrFocusPopup('settings')}
-        />
+        <Suspense fallback={POPUP_FALLBACK}>
+          <FilesView
+            tree={backend.tree}
+            treeStats={backend.treeStats}
+            workspaceConfig={backend.workspaceConfig}
+            selectedPath={selectedFilePath}
+            onSelectPath={setSelectedFilePath}
+            onReadFile={backend.readFile}
+            onWriteFile={backend.writeFile}
+            onUploadZip={backend.uploadZip}
+            onUploadFile={backend.uploadFile}
+            onRefreshTree={() => void backend.refreshTree()}
+            onLoadDir={backend.loadTreeSubdir}
+            onOpenSettings={() => openOrFocusPopup('settings')}
+          />
+        </Suspense>
       </NaviWindow>
 
       {/* COPLAND OS POPUP: RCA Reports */}
@@ -389,14 +407,16 @@ export default function App() {
         onFocus={openOrFocusPopup}
         onClose={closePopup}
       >
-        <ReportsView
-          flatFiles={backend.flatFiles}
-          selectedReportPath={selectedReportPath}
-          onSelectReport={setSelectedReportPath}
-          onReadFile={backend.readFile}
-          onOpenInEditor={handleOpenFile}
-          onRefreshTree={() => void backend.refreshTree()}
-        />
+        <Suspense fallback={POPUP_FALLBACK}>
+          <ReportsView
+            reports={backend.reports}
+            selectedReportPath={selectedReportPath}
+            onSelectReport={setSelectedReportPath}
+            onReadFile={backend.readFile}
+            onOpenInEditor={handleOpenFile}
+            onRefreshReports={() => void backend.refreshReports()}
+          />
+        </Suspense>
       </NaviWindow>
 
       {/* COPLAND OS POPUP: Isolated Pod Terminal */}
@@ -414,12 +434,14 @@ export default function App() {
         onFocus={openOrFocusPopup}
         onClose={closePopup}
       >
-        <TerminalView
-          lines={backend.terminalLines}
-          pod={backend.pod}
-          workspaceConfig={backend.workspaceConfig}
-          onRunCommand={backend.runShellCommand}
-        />
+        {openPopups.has('terminal') && (
+          <Suspense fallback={POPUP_FALLBACK}>
+            <TerminalView
+              pod={backend.pod}
+              workspaceConfig={backend.workspaceConfig}
+            />
+          </Suspense>
+        )}
       </NaviWindow>
 
       {/* COPLAND OS POPUP: Shared Sessions */}
@@ -439,9 +461,11 @@ export default function App() {
       >
         <SessionsView
           activeSessionId={backend.sessionId}
+          running={backend.running}
           sessions={backend.sessions}
           onSwitchSession={(id) => void backend.switchSession(id)}
           onResetSession={() => void backend.resetSession()}
+          onDeleteSession={backend.deleteSession}
           onRefresh={() => void backend.refreshAll()}
         />
       </NaviWindow>
@@ -461,14 +485,16 @@ export default function App() {
         onFocus={openOrFocusPopup}
         onClose={closePopup}
       >
-        <SettingsView
-          relaySettings={backend.relaySettings}
-          workspaceConfig={backend.workspaceConfig}
-          onSaveSettings={backend.saveRelaySettings}
-          onPrewarm={backend.prewarmStandbys}
-          onSelectWorkspace={backend.selectWorkspace}
-          onBrowseWorkspace={backend.browseWorkspace}
-        />
+        <Suspense fallback={POPUP_FALLBACK}>
+          <SettingsView
+            relaySettings={backend.relaySettings}
+            workspaceConfig={backend.workspaceConfig}
+            onSaveSettings={backend.saveRelaySettings}
+            onPrewarm={backend.prewarmStandbys}
+            onSelectWorkspace={backend.selectWorkspace}
+            onBrowseWorkspace={backend.browseWorkspace}
+          />
+        </Suspense>
       </NaviWindow>
     </div>
   )

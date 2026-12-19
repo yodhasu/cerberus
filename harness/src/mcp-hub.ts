@@ -5,7 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
-import { discoverClaudePluginMcpServers } from './claude-plugins.ts'
+import { discoverClaudePluginMcpServers, getClaudeConfigDirs } from './claude-plugins.ts'
 
 export type McpServerConfig =
   | { type: 'http' | 'sse'; url: string; headers?: Record<string, string>; disabled?: boolean }
@@ -96,13 +96,22 @@ function readMcpServersFromFile(filePath: string): Record<string, McpServerConfi
 function readClaudeUserMcpServers(workspaceRoot?: string): Record<string, McpServerConfig> {
   const home = homedir()
   const out: Record<string, McpServerConfig> = {}
+  const claudeDirs = getClaudeConfigDirs()
 
-  // 1. ~/.claude/settings.json (if it declares mcpServers)
-  Object.assign(out, readMcpServersFromFile(join(home, '.claude', 'settings.json')))
+  // 1. settings.json & mcp.json inside CLAUDE_CONFIG_DIR (and ~/.claude fallback)
+  for (const dir of claudeDirs) {
+    Object.assign(out, readMcpServersFromFile(join(dir, 'settings.json')))
+    Object.assign(out, readMcpServersFromFile(join(dir, 'mcp.json')))
+  }
 
-  // 2. ~/.claude.json top-level mcpServers + project-scoped mcpServers for active workspace
-  const claudeJsonPath = join(home, '.claude.json')
-  if (existsSync(claudeJsonPath)) {
+  // 2. .claude.json inside CLAUDE_CONFIG_DIR, parent of CLAUDE_CONFIG_DIR, and ~/.claude.json
+  const claudeJsonCandidates = new Set<string>([join(home, '.claude.json')])
+  for (const dir of claudeDirs) {
+    claudeJsonCandidates.add(join(dir, '.claude.json'))
+    claudeJsonCandidates.add(join(dirname(dir), '.claude.json'))
+  }
+  for (const claudeJsonPath of claudeJsonCandidates) {
+    if (!existsSync(claudeJsonPath)) continue
     try {
       const parsed = JSON.parse(readFileSync(claudeJsonPath, 'utf8')) as {
         mcpServers?: Record<string, unknown>

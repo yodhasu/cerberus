@@ -196,7 +196,33 @@ export interface TreeNode {
   path: string
   type: 'dir' | 'file'
   size?: number
+  mtimeMs?: number
+  hasChildren?: boolean
   children?: TreeNode[]
+}
+
+export interface ReportEntry {
+  name: string
+  path: string
+  size: number
+  mtimeMs: number
+}
+
+export interface LiveVisualState {
+  relayPhase: 'idle' | 'brains_running' | 'output_rendering'
+  activeBusEdge: string | null
+  activeBrain: 'cerberus-1' | 'cerberus-2' | 'cerberus-3' | 'output' | null
+  activeAction: string
+  currentToolCall: string | null
+  turnId: string | null
+  updatedAt: number
+}
+
+export interface PreloadCheckItem {
+  id: string
+  label: string
+  status: 'pending' | 'running' | 'ok' | 'warn' | 'err'
+  detail: string
 }
 
 export interface SessionSummary {

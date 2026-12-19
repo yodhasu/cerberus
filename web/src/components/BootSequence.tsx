@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { BootCheckItem, BootStateData } from '../types/cerberus'
+import { BootCheckItem, BootStateData, PreloadCheckItem } from '../types/cerberus'
 
 interface BootSequenceProps {
   boot: BootStateData | null
+  preloadChecks: PreloadCheckItem[]
+  preloadReady: boolean
   onComplete: () => void
   onRetry: () => void
 }
@@ -42,7 +44,7 @@ function logLevelClass(level: 'info' | 'ok' | 'warn' | 'err'): string {
   }
 }
 
-export function BootSequence({ boot, onComplete, onRetry }: BootSequenceProps) {
+export function BootSequence({ boot, preloadChecks, preloadReady, onComplete, onRetry }: BootSequenceProps) {
   const [phase, setPhase] = useState<BootPhase>('cli')
   const [revealedCount, setRevealedCount] = useState(0)
   const logEndRef = useRef<HTMLDivElement | null>(null)
@@ -64,17 +66,18 @@ export function BootSequence({ boot, onComplete, onRetry }: BootSequenceProps) {
     logEndRef.current?.scrollIntoView({ behavior: 'auto' })
   }, [revealedCount])
 
-  // Trigger CLI -> Flicker -> Logo + "CERBERUS SYSTEM" Splash -> Flicker -> Main Panel once all green
+  // Trigger CLI -> Flicker -> Logo + "CERBERUS SYSTEM" Splash -> Flicker -> Main Panel once backend + frontend preload are green
   useEffect(() => {
     if (phase !== 'cli') return
     if (!boot || !boot.ready || !boot.allGreen) return
+    if (!preloadReady) return
     if (revealedCount < totalLogs) return
 
     const holdTimer = window.setTimeout(() => {
       setPhase('flicker_to_splash')
-    }, 420)
+    }, 360)
     return () => window.clearTimeout(holdTimer)
-  }, [phase, boot, revealedCount, totalLogs])
+  }, [phase, boot, preloadReady, revealedCount, totalLogs])
 
   useEffect(() => {
     if (phase === 'flicker_to_splash') {
@@ -155,11 +158,13 @@ export function BootSequence({ boot, onComplete, onRetry }: BootSequenceProps) {
                   </span>
                 </div>
                 <span className="text-[11px] text-[#8E9BA8]">
-                  {boot?.ready
+                  {boot?.ready && preloadReady
                     ? boot.allGreen
-                      ? 'POST COMPLETE // ALL GREEN'
+                      ? 'POST & PRELOAD COMPLETE // ALL GREEN'
                       : 'POST HALTED // ERROR DETECTED'
-                    : 'VERIFYING SUBSYSTEMS...'}
+                    : boot?.ready
+                      ? 'PRELOADING FRONTEND WORKSPACE & MCP...'
+                      : 'VERIFYING SUBSYSTEMS...'}
                 </span>
               </div>
 
@@ -176,6 +181,7 @@ export function BootSequence({ boot, onComplete, onRetry }: BootSequenceProps) {
                   return (
                     <div
                       key={c.id}
+                      title={c.detail}
                       className={`px-2 py-1.5 border border-dashed font-mono-tabular text-[10px] flex items-center justify-between gap-1.5 ${st.badge}`}
                     >
                       <span className="font-bold truncate">{c.label}</span>
@@ -184,6 +190,24 @@ export function BootSequence({ boot, onComplete, onRetry }: BootSequenceProps) {
                   )
                 })}
               </div>
+
+              {preloadChecks.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
+                  {preloadChecks.map((c) => {
+                    const st = checkStatusStyle(c.status)
+                    return (
+                      <div
+                        key={c.id}
+                        title={c.detail}
+                        className={`px-2 py-1 border border-dashed font-mono-tabular text-[10px] flex items-center justify-between gap-1.5 ${st.badge}`}
+                      >
+                        <span className="font-bold truncate">{c.label}</span>
+                        <span className="shrink-0 font-bold">[{st.label}]</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Real Live CLI Output Log Feed */}

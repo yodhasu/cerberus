@@ -44,7 +44,16 @@ export type TreeNode = {
   path: string
   type: 'dir' | 'file'
   size?: number
+  mtimeMs?: number
+  hasChildren?: boolean
   children?: TreeNode[]
+}
+
+export type ReportEntry = {
+  name: string
+  path: string
+  size: number
+  mtimeMs: number
 }
 
 export type PodSkill = {
@@ -70,17 +79,29 @@ export class WorkspaceClient {
   }
 
   private async requestJson<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: {
-        'X-Pod-Token': this.token,
-        ...(init.body && !(init.body instanceof Uint8Array) && !Buffer.isBuffer(init.body)
-          ? { 'Content-Type': 'application/json' }
-          : {}),
-        ...(init.headers || {}),
-      },
-      signal,
-    })
+    let res: Response
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers: {
+          'X-Pod-Token': this.token,
+          ...(init.body && !(init.body instanceof Uint8Array) && !Buffer.isBuffer(init.body)
+            ? { 'Content-Type': 'application/json' }
+            : {}),
+          ...(init.headers || {}),
+        },
+        signal,
+      })
+    } catch (e) {
+      const err = e as Error & { cause?: unknown }
+      const cause =
+        err?.cause instanceof Error
+          ? `${err.cause.name}: ${err.cause.message}`
+          : err?.cause
+            ? String(err.cause)
+            : ''
+      throw new Error(`Pod request ${path} failed: ${err?.message || String(e)}${cause ? ` (${cause})` : ''}`)
+    }
     const text = await res.text()
     let parsed: unknown
     try {
@@ -100,8 +121,14 @@ export class WorkspaceClient {
     return (await res.json()) as PodHealth
   }
 
-  async tree(depth = 4): Promise<{ ok: boolean; tree: TreeNode[]; fileCount: number; totalBytes: number }> {
-    return this.requestJson(`/fs/tree?depth=${depth}`, { method: 'GET' })
+  async tree(depth = 2, subPath?: string): Promise<{ ok: boolean; tree: TreeNode[]; fileCount: number; totalBytes: number }> {
+    const qs = new URLSearchParams({ depth: String(depth) })
+    if (subPath && subPath.trim()) qs.set('path', subPath.trim())
+    return this.requestJson(`/fs/tree?${qs.toString()}`, { method: 'GET' })
+  }
+
+  async reports(): Promise<{ ok: boolean; reports: ReportEntry[] }> {
+    return this.requestJson('/fs/reports', { method: 'GET' })
   }
 
   async readFile(input: Record<string, unknown>, signal?: AbortSignal): Promise<PodOpResult> {

@@ -57,6 +57,8 @@ export type TreeNode = {
   path: string
   type: 'dir' | 'file'
   size?: number
+  mtimeMs?: number
+  hasChildren?: boolean
   children?: TreeNode[]
 }
 
@@ -330,6 +332,13 @@ export async function podReadFile(
   }
 
   if (params.raw === true) {
+    const MAX_RAW_TEXT_BYTES = 10 * 1024 * 1024
+    if (buf.length > MAX_RAW_TEXT_BYTES) {
+      const head = buf.subarray(0, MAX_RAW_TEXT_BYTES).toString('utf8')
+      return {
+        output: `${head}\n\n... [Truncated at 10 MB for browser viewer; full file is ${(buf.length / (1024 * 1024)).toFixed(1)} MB — download via Save button]`,
+      }
+    }
     return { output: buf.toString('utf8') }
   }
 
@@ -616,8 +625,13 @@ export async function podGrep(
   }
 }
 
-export async function podFileTree(workspaceRoot: string, maxDepth = 4): Promise<{ tree: TreeNode[]; fileCount: number; totalBytes: number }> {
+export async function podFileTree(
+  workspaceRoot: string,
+  maxDepth = 2,
+  subPath?: string,
+): Promise<{ tree: TreeNode[]; fileCount: number; totalBytes: number }> {
   const root = resolve(workspaceRoot)
+  const startDir = subPath && subPath.trim() && subPath.trim() !== '.' ? resolveConfinedPath(subPath, root) : root
   let fileCount = 0
   let totalBytes = 0
 
@@ -630,20 +644,78 @@ export async function podFileTree(workspaceRoot: string, maxDepth = 4): Promise<
       const full = join(dir, e.name)
       const rel = relative(root, full).replaceAll('\\', '/')
       if (e.isDirectory()) {
-        const skipChildren = isIgnoredDirName(e.name) || depth >= maxDepth
-        const children = skipChildren ? [] : await build(full, depth + 1)
-        nodes.push({ name: e.name, path: rel, type: 'dir', children })
+        const st = await stat(full).catch(() => null)
+        const ignored = isIgnoredDirName(e.name)
+        const defer = ignored || depth >= maxDepth
+        const children = defer ? undefined : await build(full, depth + 1)
+        nodes.push({
+          name: e.name,
+          path: rel,
+          type: 'dir',
+          mtimeMs: st?.mtimeMs ?? 0,
+          hasChildren: defer ? true : (children?.length ?? 0) > 0,
+          ...(children !== undefined ? { children } : {}),
+        })
       } else if (e.isFile()) {
         const st = await stat(full).catch(() => null)
         const size = st?.size ?? 0
         fileCount++
         totalBytes += size
-        nodes.push({ name: e.name, path: rel, type: 'file', size })
+        nodes.push({ name: e.name, path: rel, type: 'file', size, mtimeMs: st?.mtimeMs ?? 0 })
       }
     }
     return nodes
   }
 
-  const tree = await build(root, 0)
+  const tree = await build(startDir, 0)
   return { tree, fileCount, totalBytes }
+}
+
+export type ReportEntry = {
+  name: string
+  path: string
+  size: number
+  mtimeMs: number
+}
+
+export async function podListReports(workspaceRoot: string): Promise<{ reports: ReportEntry[] }> {
+  const root = resolve(workspaceRoot)
+  const reports: ReportEntry[] = []
+  const seen = new Set<string>()
+
+  async function scanDir(dir: string, depth: number, requireReportName: boolean): Promise<void> {
+    if (depth > 3) return
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const e of entries) {
+      if (e.name === '.DS_Store') continue
+      const full = join(dir, e.name)
+      if (e.isDirectory()) {
+        if (isIgnoredDirName(e.name)) continue
+        if (!requireReportName) await scanDir(full, depth + 1, false)
+      } else if (e.isFile()) {
+        const rel = relative(root, full).replaceAll('\\', '/')
+        if (seen.has(rel)) continue
+        if (requireReportName && !(e.name.toLowerCase().endsWith('.md') && e.name.toLowerCase().includes('report'))) {
+          continue
+        }
+        const st = await stat(full).catch(() => null)
+        seen.add(rel)
+        reports.push({
+          name: e.name,
+          path: rel,
+          size: st?.size ?? 0,
+          mtimeMs: st?.mtimeMs ?? 0,
+        })
+      }
+    }
+  }
+
+  const reportsDir = join(root, '.cerberus', 'reports')
+  if (existsSync(reportsDir)) {
+    await scanDir(reportsDir, 0, false)
+  }
+  await scanDir(root, 0, true)
+
+  reports.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name))
+  return { reports }
 }

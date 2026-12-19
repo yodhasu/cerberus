@@ -43,73 +43,90 @@ function readPluginManifest(installPath: string): Record<string, unknown> | unde
   )
 }
 
+export function getClaudeConfigDirs(): string[] {
+  const dirs: string[] = []
+  const envDir = process.env.CLAUDE_CONFIG_DIR?.trim()
+  if (envDir) dirs.push(resolve(envDir))
+  const homeDir = resolve(join(homedir(), '.claude'))
+  if (!dirs.some((d) => d.toLowerCase() === homeDir.toLowerCase())) {
+    dirs.push(homeDir)
+  }
+  return dirs
+}
+
 /**
  * Discovers installed & enabled Claude Code plugins from:
- * 1. `~/.claude/plugins/installed_plugins.json` + `~/.claude/settings.json` (`enabledPlugins`)
- * 2. `CLAUDE_CODE_PLUGIN_DIRS` (from process env or `~/.claude/settings.json` `env.CLAUDE_CODE_PLUGIN_DIRS`)
+ * 1. `$CLAUDE_CONFIG_DIR/plugins/installed_plugins.json` (and `~/.claude` fallback) + `settings.json` (`enabledPlugins`)
+ * 2. `CLAUDE_CODE_PLUGIN_DIRS` (from process env or `settings.json` `env.CLAUDE_CODE_PLUGIN_DIRS`)
  */
 export function discoverClaudePlugins(): InstalledClaudePlugin[] {
-  const home = homedir()
-  const claudeDir = join(home, '.claude')
-  const settings = readJsonSafe<{
-    enabledPlugins?: Record<string, boolean>
-    env?: Record<string, string>
-  }>(join(claudeDir, 'settings.json'))
-  const installed = readJsonSafe<{
-    plugins?: Record<
-      string,
-      Array<{
-        scope?: string
-        installPath?: string
-        version?: string
-      }>
-    >
-  }>(join(claudeDir, 'plugins', 'installed_plugins.json'))
-
-  const enabledMap = settings?.enabledPlugins ?? {}
+  const claudeDirs = getClaudeConfigDirs()
   const results: InstalledClaudePlugin[] = []
   const seenPaths = new Set<string>()
+  const seenIds = new Set<string>()
+  const envPluginDirValues: string[] = [process.env.CLAUDE_CODE_PLUGIN_DIRS || '']
 
-  for (const [id, entries] of Object.entries(installed?.plugins ?? {})) {
-    if (!Array.isArray(entries) || entries.length === 0) continue
-    // Prefer user-scoped install, fallback to last entry
-    const chosen = entries.find((e) => e.scope === 'user' && e.installPath && existsSync(e.installPath))
-      ?? [...entries].reverse().find((e) => e.installPath && existsSync(e.installPath))
-    if (!chosen?.installPath) continue
-    const absPath = resolve(chosen.installPath)
-    seenPaths.add(absPath.toLowerCase())
+  for (const claudeDir of claudeDirs) {
+    const settings = readJsonSafe<{
+      enabledPlugins?: Record<string, boolean>
+      env?: Record<string, string>
+    }>(join(claudeDir, 'settings.json'))
+    if (settings?.env?.CLAUDE_CODE_PLUGIN_DIRS) {
+      envPluginDirValues.push(settings.env.CLAUDE_CODE_PLUGIN_DIRS)
+    }
+    const installed = readJsonSafe<{
+      plugins?: Record<
+        string,
+        Array<{
+          scope?: string
+          installPath?: string
+          version?: string
+        }>
+      >
+    }>(join(claudeDir, 'plugins', 'installed_plugins.json'))
 
-    const manifest = readPluginManifest(absPath)
-    const enabled = id in enabledMap ? enabledMap[id] === true : true
-    const name =
-      (typeof manifest?.name === 'string' && manifest.name.trim()) ||
-      id.split('@')[0] ||
-      basename(absPath)
-    const description =
-      typeof manifest?.description === 'string' && manifest.description.trim()
-        ? manifest.description.trim()
-        : undefined
-    const version =
-      chosen.version || (typeof manifest?.version === 'string' ? manifest.version : undefined)
+    const enabledMap = settings?.enabledPlugins ?? {}
 
-    results.push({
-      id,
-      name,
-      version,
-      description,
-      scope: chosen.scope || 'user',
-      enabled,
-      installPath: absPath,
-      source: 'installed',
-      capabilities: detectCapabilities(absPath, manifest, id),
-    })
+    for (const [id, entries] of Object.entries(installed?.plugins ?? {})) {
+      if (seenIds.has(id) || !Array.isArray(entries) || entries.length === 0) continue
+      // Prefer user-scoped install, fallback to last entry
+      const chosen = entries.find((e) => e.scope === 'user' && e.installPath && existsSync(e.installPath))
+        ?? [...entries].reverse().find((e) => e.installPath && existsSync(e.installPath))
+      if (!chosen?.installPath) continue
+      const absPath = resolve(chosen.installPath)
+      if (seenPaths.has(absPath.toLowerCase())) continue
+      seenPaths.add(absPath.toLowerCase())
+      seenIds.add(id)
+
+      const manifest = readPluginManifest(absPath)
+      const enabled = id in enabledMap ? enabledMap[id] === true : true
+      const name =
+        (typeof manifest?.name === 'string' && manifest.name.trim()) ||
+        id.split('@')[0] ||
+        basename(absPath)
+      const description =
+        typeof manifest?.description === 'string' && manifest.description.trim()
+          ? manifest.description.trim()
+          : undefined
+      const version =
+        chosen.version || (typeof manifest?.version === 'string' ? manifest.version : undefined)
+
+      results.push({
+        id,
+        name,
+        version,
+        description,
+        scope: chosen.scope || 'user',
+        enabled,
+        installPath: absPath,
+        source: 'installed',
+        capabilities: detectCapabilities(absPath, manifest, id),
+      })
+    }
   }
 
   // Also discover local plugin directories declared via CLAUDE_CODE_PLUGIN_DIRS
-  const rawDirs = [
-    process.env.CLAUDE_CODE_PLUGIN_DIRS || '',
-    settings?.env?.CLAUDE_CODE_PLUGIN_DIRS || '',
-  ]
+  const rawDirs = envPluginDirValues
     .filter(Boolean)
     .join(process.platform === 'win32' ? ';' : ':')
 

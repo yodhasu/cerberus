@@ -3,9 +3,11 @@ import { mkdir, readdir, readFile, stat } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, parse, relative, resolve } from 'node:path'
+import { WebSocketServer } from 'ws'
 import { exportWorkspaceZip, extractZipToWorkspace, saveFileToWorkspace } from './archive.ts'
 import { detectPlaywrightAvailable, detectPodShell, podExec } from './exec-ops.ts'
-import { podEditFile, podFileTree, podGlob, podGrep, podReadFile, podWriteFile, resolveConfinedPath } from './fs-ops.ts'
+import { podEditFile, podFileTree, podGlob, podGrep, podListReports, podReadFile, podWriteFile, resolveConfinedPath } from './fs-ops.ts'
+import { attachPodTerminal } from './pty-ops.ts'
 import { podSandboxRun } from './sandbox-ops.ts'
 import { discoverPodSkills } from './skills-ops.ts'
 
@@ -191,8 +193,14 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && path === '/fs/tree') {
-      const depth = Number(url.searchParams.get('depth') || 4)
-      const data = await podFileTree(workspaceRoot, Number.isFinite(depth) ? depth : 4)
+      const depth = Number(url.searchParams.get('depth') || 2)
+      const subPath = url.searchParams.get('path') || undefined
+      const data = await podFileTree(workspaceRoot, Number.isFinite(depth) ? Math.min(Math.max(depth, 0), 6) : 2, subPath)
+      return sendJson(res, 200, { ok: true, ...data })
+    }
+
+    if (req.method === 'GET' && path === '/fs/reports') {
+      const data = await podListReports(workspaceRoot)
       return sendJson(res, 200, { ok: true, ...data })
     }
 
@@ -302,6 +310,29 @@ const server = createServer(async (req, res) => {
     const msg = e instanceof Error ? e.message : String(e)
     sendJson(res, status, { ok: false, output: msg, isError: true, error: msg })
   }
+})
+
+const termWss = new WebSocketServer({ noServer: true })
+
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+  if (url.pathname !== '/ws/terminal') {
+    socket.destroy()
+    return
+  }
+  if (req.headers['x-pod-token'] !== POD_TOKEN) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  const cols = Number(url.searchParams.get('cols') || 100)
+  const rows = Number(url.searchParams.get('rows') || 28)
+  termWss.handleUpgrade(req, socket, head, (ws) => {
+    attachPodTerminal(ws, workspaceRoot, {
+      cols: Number.isFinite(cols) ? cols : 100,
+      rows: Number.isFinite(rows) ? rows : 28,
+    })
+  })
 })
 
 server.listen(PORT, HOST, () => {

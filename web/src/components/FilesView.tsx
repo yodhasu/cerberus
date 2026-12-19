@@ -1,13 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowUpDown,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Download,
   ExternalLink,
   Eye,
   FileCode,
   FilePlus,
   Folder,
+  FolderOpen,
   Loader2,
   RefreshCw,
   Save,
@@ -15,6 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import { TreeNode, WorkspaceConfigData } from '../types/cerberus'
+import { SplitPane } from './SplitPane'
 
 interface UploadProgress {
   phase: 'uploading' | 'processing'
@@ -34,10 +41,46 @@ interface FilesViewProps {
   onUploadZip: (file: File, onProgress?: (p: UploadProgress) => void) => Promise<Record<string, unknown>>
   onUploadFile: (file: File, onProgress?: (p: UploadProgress) => void) => Promise<Record<string, unknown>>
   onRefreshTree: () => void
+  onLoadDir?: (dirPath: string) => Promise<void>
   onOpenSettings: () => void
 }
 
 type FileKind = 'pdf' | 'image' | 'html' | 'binary' | 'text'
+type FileSortKey = 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-asc' | 'size-desc' | 'size-asc'
+
+function sortTreeNodes(nodes: TreeNode[], sortKey: FileSortKey): TreeNode[] {
+  const copy = [...nodes]
+  copy.sort((a, b) => {
+    // Always keep directories above files
+    if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+    switch (sortKey) {
+      case 'name-desc':
+        return b.name.localeCompare(a.name)
+      case 'mtime-desc':
+        return (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || a.name.localeCompare(b.name)
+      case 'mtime-asc':
+        return (a.mtimeMs ?? 0) - (b.mtimeMs ?? 0) || a.name.localeCompare(b.name)
+      case 'size-desc':
+        return (b.size ?? 0) - (a.size ?? 0) || a.name.localeCompare(b.name)
+      case 'size-asc':
+        return (a.size ?? 0) - (b.size ?? 0) || a.name.localeCompare(b.name)
+      case 'name-asc':
+      default:
+        return a.name.localeCompare(b.name)
+    }
+  })
+  return copy
+}
+
+function collectDirPaths(nodes: TreeNode[], out: string[] = []): string[] {
+  for (const n of nodes) {
+    if (n.type === 'dir') {
+      out.push(n.path)
+      if (n.children) collectDirPaths(n.children, out)
+    }
+  }
+  return out
+}
 
 function detectFileKind(p: string): FileKind {
   const ext = p.split('.').pop()?.toLowerCase() || ''
@@ -54,47 +97,90 @@ function TreeList({
   nodes,
   depth,
   selectedPath,
+  expandedDirs,
+  loadingDirs,
+  sortKey,
+  onToggleDir,
   onSelect,
 }: {
   nodes: TreeNode[]
   depth: number
   selectedPath: string
+  expandedDirs: Set<string>
+  loadingDirs: Set<string>
+  sortKey: FileSortKey
+  onToggleDir: (node: TreeNode) => void
   onSelect: (path: string) => void
 }) {
+  const ordered = useMemo(() => sortTreeNodes(nodes, sortKey), [nodes, sortKey])
   return (
     <>
-      {nodes.map((n) => (
-        <div key={n.path}>
-          {n.type === 'dir' ? (
-            <>
-              <div
-                style={{ paddingLeft: 8 + depth * 12 }}
-                className="py-1 pr-2 text-[11.5px] font-mono-tabular text-[#FF7A1A] flex items-center gap-1.5 truncate select-none"
+      {ordered.map((n) => {
+        const isExpanded = n.type === 'dir' && expandedDirs.has(n.path)
+        const isLoading = n.type === 'dir' && loadingDirs.has(n.path)
+        return (
+          <div key={n.path}>
+            {n.type === 'dir' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onToggleDir(n)}
+                  style={{ paddingLeft: 6 + depth * 12 }}
+                  className="w-full py-1 pr-2 text-left text-[11.5px] font-mono-tabular text-[#FF7A1A] hover:bg-[#10141C] flex items-center gap-1 truncate select-none cursor-pointer"
+                >
+                  {isLoading ? (
+                    <Loader2 className="w-3 h-3 shrink-0 animate-spin text-[#8E98A8]" />
+                  ) : isExpanded ? (
+                    <ChevronDown className="w-3 h-3 shrink-0 text-[#8E98A8]" />
+                  ) : (
+                    <ChevronRight className="w-3 h-3 shrink-0 text-[#8E98A8]" />
+                  )}
+                  {isExpanded ? (
+                    <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Folder className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">{n.name}</span>
+                </button>
+                {isExpanded && n.children && n.children.length > 0 && (
+                  <TreeList
+                    nodes={n.children}
+                    depth={depth + 1}
+                    selectedPath={selectedPath}
+                    expandedDirs={expandedDirs}
+                    loadingDirs={loadingDirs}
+                    sortKey={sortKey}
+                    onToggleDir={onToggleDir}
+                    onSelect={onSelect}
+                  />
+                )}
+                {isExpanded && n.children && n.children.length === 0 && !isLoading && (
+                  <div
+                    style={{ paddingLeft: 24 + depth * 12 }}
+                    className="py-0.5 text-[10.5px] font-mono-tabular text-[#535E70] italic"
+                  >
+                    (empty)
+                  </div>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onSelect(n.path)}
+                style={{ paddingLeft: 20 + depth * 12 }}
+                className={`w-full py-1 pr-2 text-left text-[11.5px] font-mono-tabular flex items-center gap-1.5 truncate cursor-pointer ${
+                  selectedPath === n.path
+                    ? 'bg-[#1D0F05] text-[#FF9E4F]'
+                    : 'text-[#B8C2D0] hover:bg-[#10141C] hover:text-[#E6EAF0]'
+                }`}
               >
-                <Folder className="w-3.5 h-3.5 shrink-0" />
+                <FileCode className="w-3.5 h-3.5 shrink-0 text-[#677284]" />
                 <span className="truncate">{n.name}</span>
-              </div>
-              {n.children && n.children.length > 0 && (
-                <TreeList nodes={n.children} depth={depth + 1} selectedPath={selectedPath} onSelect={onSelect} />
-              )}
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => onSelect(n.path)}
-              style={{ paddingLeft: 8 + depth * 12 }}
-              className={`w-full py-1 pr-2 text-left text-[11.5px] font-mono-tabular flex items-center gap-1.5 truncate cursor-pointer ${
-                selectedPath === n.path
-                  ? 'bg-[#1D0F05] text-[#FF9E4F]'
-                  : 'text-[#B8C2D0] hover:bg-[#10141C] hover:text-[#E6EAF0]'
-              }`}
-            >
-              <FileCode className="w-3.5 h-3.5 shrink-0 text-[#677284]" />
-              <span className="truncate">{n.name}</span>
-            </button>
-          )}
-        </div>
-      ))}
+              </button>
+            )}
+          </div>
+        )
+      })}
     </>
   )
 }
@@ -110,6 +196,7 @@ export function FilesView({
   onUploadZip,
   onUploadFile,
   onRefreshTree,
+  onLoadDir,
   onOpenSettings,
 }: FilesViewProps) {
   const [pathInput, setPathInput] = useState(selectedPath)
@@ -117,6 +204,34 @@ export function FilesView({
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview')
   const [status, setStatus] = useState<'ready' | 'loading' | 'dirty' | 'saving' | 'saved' | 'error'>('ready')
   const [statusMsg, setStatusMsg] = useState('Select a file')
+  const [sortKey, setSortKey] = useState<FileSortKey>('name-asc')
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set())
+  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set())
+
+  const handleToggleDir = async (node: TreeNode) => {
+    const isCurrentlyOpen = expandedDirs.has(node.path)
+    if (isCurrentlyOpen) {
+      setExpandedDirs((prev) => {
+        const next = new Set(prev)
+        next.delete(node.path)
+        return next
+      })
+      return
+    }
+    setExpandedDirs((prev) => new Set(prev).add(node.path))
+    if (node.children === undefined && node.hasChildren && onLoadDir) {
+      setLoadingDirs((prev) => new Set(prev).add(node.path))
+      try {
+        await onLoadDir(node.path)
+      } finally {
+        setLoadingDirs((prev) => {
+          const next = new Set(prev)
+          next.delete(node.path)
+          return next
+        })
+      }
+    }
+  }
   const [uploadState, setUploadState] = useState<{
     kind: 'zip' | 'file'
     fileName: string
@@ -337,125 +452,180 @@ export function FilesView({
         </div>
       )}
 
-      <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[240px_1fr] overflow-hidden">
-        <div className="border-b md:border-b-0 md:border-r border-[#1E2633] bg-[#090B0F] overflow-y-auto py-1.5 max-h-[180px] md:max-h-none">
-          <div className="px-2.5 pb-1.5 mb-1 border-b border-[#1A212C] text-[10.5px] font-mono-tabular text-[#677284] flex justify-between">
-            <span>FILES ({treeStats.fileCount})</span>
-            <span>{(treeStats.totalBytes / 1024).toFixed(1)} KB</span>
-          </div>
-          {tree.length === 0 ? (
-            <div className="px-3 py-4 text-xs font-mono-tabular text-[#677284]">Workspace is empty.</div>
-          ) : (
-            <TreeList nodes={tree} depth={0} selectedPath={selectedPath} onSelect={(p) => { onSelectPath(p); void loadFile(p) }} />
-          )}
-        </div>
-
-        <div className="flex-1 min-h-0 flex flex-col">
-          <div className="px-3 py-2 border-b border-[#1E2633] bg-[#0D1117] flex items-center gap-2 shrink-0">
-            <input
-              value={pathInput}
-              onChange={(e) => setPathInput(e.target.value)}
-              placeholder="path/to/file.ts"
-              className="flex-1 min-w-0 px-2.5 py-1 bg-[#050505] border border-[#263040] font-mono-tabular text-xs text-[#E6EAF0] focus:border-[#FF7A1A] focus:outline-none"
-            />
-            {kind === 'html' && (
-              <button
-                type="button"
-                onClick={() => setViewMode((m) => (m === 'preview' ? 'code' : 'preview'))}
-                className="px-2 py-1 text-[11px] font-mono-tabular border border-[#38BDF8]/60 bg-[#061F2E] text-[#7CE8FF] flex items-center gap-1 cursor-pointer"
-              >
-                <Eye className="w-3 h-3" />
-                <span>{viewMode === 'preview' ? 'Code' : 'Render'}</span>
-              </button>
-            )}
-            {rawUrl && (kind === 'pdf' || kind === 'image' || kind === 'html' || kind === 'binary') && (
-              <>
-                <a
-                  href={rawUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] text-[#C4CDD8] hover:border-[#FF7A1A] flex items-center gap-1"
+      <SplitPane
+        storageKey="cerberus:split:files"
+        defaultLeftPx={260}
+        minLeftPx={170}
+        maxLeftPx={540}
+        leftClassName="bg-[#090B0F]"
+        left={
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div className="px-2.5 py-1.5 border-b border-[#1A212C] text-[10.5px] font-mono-tabular text-[#677284] flex items-center justify-between gap-1 shrink-0">
+              <span>FILES ({treeStats.fileCount})</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  title="Expand loaded folders"
+                  onClick={() => setExpandedDirs(new Set(collectDirPaths(tree)))}
+                  className="p-0.5 text-[#8E98A8] hover:text-[#FF7A1A] cursor-pointer"
                 >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>Open</span>
-                </a>
+                  <ChevronsUpDown className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  title="Collapse all folders"
+                  onClick={() => setExpandedDirs(new Set())}
+                  className="p-0.5 text-[#8E98A8] hover:text-[#FF7A1A] cursor-pointer"
+                >
+                  <ChevronsDownUp className="w-3 h-3" />
+                </button>
+                <span className="text-[10px]">{(treeStats.totalBytes / 1024).toFixed(0)}KB</span>
+              </div>
+            </div>
+            <div className="px-2 py-1 border-b border-[#151B24] flex items-center gap-1.5 text-[10.5px] font-mono-tabular text-[#8E98A8] shrink-0">
+              <ArrowUpDown className="w-3 h-3 shrink-0 text-[#677284]" />
+              <select
+                value={sortKey}
+                onChange={(e) => setSortKey(e.target.value as FileSortKey)}
+                aria-label="Sort files"
+                className="flex-1 min-w-0 bg-[#050505] border border-[#1E2633] text-[10.5px] text-[#C4CDD8] px-1.5 py-0.5 focus:outline-none focus:border-[#FF7A1A]"
+              >
+                <option value="name-asc">Name (A–Z)</option>
+                <option value="name-desc">Name (Z–A)</option>
+                <option value="mtime-desc">Modified (Newest)</option>
+                <option value="mtime-asc">Modified (Oldest)</option>
+                <option value="size-desc">Size (Largest)</option>
+                <option value="size-asc">Size (Smallest)</option>
+              </select>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto py-1">
+              {tree.length === 0 ? (
+                <div className="px-3 py-4 text-xs font-mono-tabular text-[#677284]">Workspace is empty.</div>
+              ) : (
+                <TreeList
+                  nodes={tree}
+                  depth={0}
+                  selectedPath={selectedPath}
+                  expandedDirs={expandedDirs}
+                  loadingDirs={loadingDirs}
+                  sortKey={sortKey}
+                  onToggleDir={(n) => void handleToggleDir(n)}
+                  onSelect={(p) => {
+                    onSelectPath(p)
+                    void loadFile(p)
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        }
+        right={
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div className="px-3 py-2 border-b border-[#1E2633] bg-[#0D1117] flex items-center gap-2 shrink-0">
+              <input
+                value={pathInput}
+                onChange={(e) => setPathInput(e.target.value)}
+                placeholder="path/to/file.ts"
+                className="flex-1 min-w-0 px-2.5 py-1 bg-[#050505] border border-[#263040] font-mono-tabular text-xs text-[#E6EAF0] focus:border-[#FF7A1A] focus:outline-none"
+              />
+              {kind === 'html' && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode((m) => (m === 'preview' ? 'code' : 'preview'))}
+                  className="px-2 py-1 text-[11px] font-mono-tabular border border-[#38BDF8]/60 bg-[#061F2E] text-[#7CE8FF] flex items-center gap-1 cursor-pointer"
+                >
+                  <Eye className="w-3 h-3" />
+                  <span>{viewMode === 'preview' ? 'Code' : 'Render'}</span>
+                </button>
+              )}
+              {rawUrl && (kind === 'pdf' || kind === 'image' || kind === 'html' || kind === 'binary') && (
+                <>
+                  <a
+                    href={rawUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] text-[#C4CDD8] hover:border-[#FF7A1A] flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Open</span>
+                  </a>
+                  <a
+                    href={rawUrl}
+                    download
+                    className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] text-[#C4CDD8] hover:border-[#FF7A1A] flex items-center gap-1"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Save</span>
+                  </a>
+                </>
+              )}
+              <span className="text-[10.5px] font-mono-tabular px-2 py-0.5 border border-[#263040] text-[#8E98A8] shrink-0">
+                {statusMsg}
+              </span>
+              {(kind === 'text' || (kind === 'html' && viewMode === 'code')) && (
+                <button
+                  type="button"
+                  onClick={() => void handleSave()}
+                  className="px-2.5 py-1 bg-[#FF7A1A] text-[#000000] font-display text-xs font-bold tracking-wider hover:bg-[#FF9647] flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>SAVE</span>
+                </button>
+              )}
+            </div>
+
+            {kind === 'pdf' && rawUrl ? (
+              <div className="flex-1 min-h-0 flex flex-col bg-[#111]">
+                <iframe
+                  key={rawUrl}
+                  title={pathInput}
+                  src={rawUrl}
+                  className="flex-1 w-full h-full min-h-[320px] border-0 bg-[#111]"
+                />
+              </div>
+            ) : kind === 'image' && rawUrl ? (
+              <div className="flex-1 min-h-0 overflow-auto p-6 flex items-center justify-center bg-[#080A0D]">
+                <img src={rawUrl} alt={pathInput} className="max-w-full max-h-full object-contain border border-[#263040]" />
+              </div>
+            ) : kind === 'html' && viewMode === 'preview' && rawUrl ? (
+              <iframe title={pathInput} src={rawUrl} sandbox="allow-scripts allow-same-origin" className="flex-1 w-full bg-white" />
+            ) : kind === 'binary' && rawUrl ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3 bg-[#050505]">
+                <div className="font-display text-sm font-bold text-[#FF9E4F]">{pathInput}</div>
+                <p className="text-xs font-mono-tabular text-[#8E98A8] max-w-md">
+                  Binary document ({pathInput.split('.').pop()?.toUpperCase()}). Open or download directly from the workspace pod.
+                </p>
                 <a
                   href={rawUrl}
                   download
-                  className="px-2 py-1 text-[11px] font-mono-tabular border border-[#263040] text-[#C4CDD8] hover:border-[#FF7A1A] flex items-center gap-1"
+                  className="px-4 py-2 bg-[#FF7A1A] text-[#000000] font-display text-xs font-bold tracking-wider inline-flex items-center gap-1.5"
                 >
-                  <Download className="w-3 h-3" />
-                  <span>Save</span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>DOWNLOAD / OPEN FILE</span>
                 </a>
-              </>
-            )}
-            <span className="text-[10.5px] font-mono-tabular px-2 py-0.5 border border-[#263040] text-[#8E98A8] shrink-0">
-              {statusMsg}
-            </span>
-            {(kind === 'text' || (kind === 'html' && viewMode === 'code')) && (
-              <button
-                type="button"
-                onClick={() => void handleSave()}
-                className="px-2.5 py-1 bg-[#FF7A1A] text-[#000000] font-display text-xs font-bold tracking-wider hover:bg-[#FF9647] flex items-center gap-1 shrink-0 cursor-pointer"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>SAVE</span>
-              </button>
+              </div>
+            ) : (
+              <textarea
+                value={content}
+                onChange={(e) => {
+                  setContent(e.target.value)
+                  setStatus('dirty')
+                  setStatusMsg('Unsaved *')
+                }}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                    e.preventDefault()
+                    void handleSave()
+                  }
+                }}
+                spellCheck={false}
+                placeholder="Select any file (code, markdown, PDF, image, HTML slides, docx/pptx) from /workspace."
+                className="flex-1 min-h-0 w-full overflow-y-auto p-3.5 bg-[#050505] text-[#E6EAF0] font-mono-tabular text-xs leading-relaxed resize-none focus:outline-none"
+              />
             )}
           </div>
-
-          {/* Binary / Media / Document Renderer (#1) */}
-          {kind === 'pdf' && rawUrl ? (
-            <div className="flex-1 min-h-0 flex flex-col bg-[#111]">
-              <iframe
-                key={rawUrl}
-                title={pathInput}
-                src={rawUrl}
-                className="flex-1 w-full h-full min-h-[420px] border-0 bg-[#111]"
-              />
-            </div>
-          ) : kind === 'image' && rawUrl ? (
-            <div className="flex-1 min-h-0 overflow-auto p-6 flex items-center justify-center bg-[#080A0D]">
-              <img src={rawUrl} alt={pathInput} className="max-w-full max-h-full object-contain border border-[#263040]" />
-            </div>
-          ) : kind === 'html' && viewMode === 'preview' && rawUrl ? (
-            <iframe title={pathInput} src={rawUrl} sandbox="allow-scripts allow-same-origin" className="flex-1 w-full bg-white" />
-          ) : kind === 'binary' && rawUrl ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3 bg-[#050505]">
-              <div className="font-display text-sm font-bold text-[#FF9E4F]">{pathInput}</div>
-              <p className="text-xs font-mono-tabular text-[#8E98A8] max-w-md">
-                Binary document ({pathInput.split('.').pop()?.toUpperCase()}). Open or download directly from the workspace pod.
-              </p>
-              <a
-                href={rawUrl}
-                download
-                className="px-4 py-2 bg-[#FF7A1A] text-[#000000] font-display text-xs font-bold tracking-wider inline-flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>DOWNLOAD / OPEN FILE</span>
-              </a>
-            </div>
-          ) : (
-            <textarea
-              value={content}
-              onChange={(e) => {
-                setContent(e.target.value)
-                setStatus('dirty')
-                setStatusMsg('Unsaved *')
-              }}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-                  e.preventDefault()
-                  void handleSave()
-                }
-              }}
-              spellCheck={false}
-              placeholder="Select any file (code, markdown, PDF, image, HTML slides, docx/pptx) from /workspace."
-              className="flex-1 w-full p-3.5 bg-[#050505] text-[#E6EAF0] font-mono-tabular text-xs leading-relaxed resize-none focus:outline-none"
-            />
-          )}
-        </div>
-      </div>
+        }
+      />
     </div>
   )
 }

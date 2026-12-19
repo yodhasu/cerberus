@@ -1,10 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { WebSocketServer, type WebSocket } from 'ws'
+import { gzipSync } from 'node:zlib'
+import { WebSocket, WebSocketServer } from 'ws'
 import { BrainCapabilityRegistry } from './capabilities.ts'
 import { getClaudeAuthStatus, startClaudeLogin } from './claude-auth.ts'
 import {
@@ -442,9 +443,25 @@ async function runStartupSystemCheck(): Promise<void> {
   )
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
-  res.end(JSON.stringify(body))
+function sendJson(res: ServerResponse, status: number, body: unknown, req?: IncomingMessage): void {
+  const raw = Buffer.from(JSON.stringify(body), 'utf8')
+  const acceptEnc = String(req?.headers['accept-encoding'] ?? '')
+  if (raw.byteLength > 1024 && /\bgzip\b/i.test(acceptEnc)) {
+    const gz = gzipSync(raw, { level: 6 })
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      Vary: 'Accept-Encoding',
+      'Content-Length': String(gz.byteLength),
+    })
+    res.end(gz)
+    return
+  }
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(raw.byteLength),
+  })
+  res.end(raw)
 }
 
 async function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -471,7 +488,7 @@ function syncMcpContext(health: PodHealth | null): void {
   if (!health) return
   mcpHub.setWorkspaceContext({
     workspaceRoot: health.workspaceRoot,
-    includeUserMcp: health.isolationMode === 'local-process',
+    includeUserMcp: true,
   })
 }
 
@@ -570,14 +587,30 @@ const STATIC_MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 }
 
-async function tryServePublicStatic(reqPath: string, res: ServerResponse): Promise<boolean> {
+async function tryServePublicStatic(reqPath: string, res: ServerResponse, req?: IncomingMessage): Promise<boolean> {
   const cleanRel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '')
-  if (cleanRel.startsWith('api/') || cleanRel.startsWith('internal/') || cleanRel === 'ws') return false
+  if (cleanRel.startsWith('api/') || cleanRel.startsWith('internal/') || cleanRel === 'ws' || cleanRel === 'ws/terminal') return false
   const full = resolve(PUBLIC_DIR, cleanRel)
   if (!full.startsWith(PUBLIC_DIR) || !existsSync(full)) return false
-  const mime = STATIC_MIME[extname(full).toLowerCase()] || 'application/octet-stream'
+  const ext = extname(full).toLowerCase()
+  const mime = STATIC_MIME[ext] || 'application/octet-stream'
   const buf = await readFile(full)
-  res.writeHead(200, { 'Content-Type': mime, 'Content-Length': String(buf.byteLength) })
+  const cacheControl = cleanRel.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache'
+  const compressible = ext === '.html' || ext === '.js' || ext === '.mjs' || ext === '.css' || ext === '.json' || ext === '.svg'
+  const acceptEnc = String(req?.headers['accept-encoding'] ?? '')
+  if (compressible && buf.byteLength > 1024 && /\bgzip\b/i.test(acceptEnc)) {
+    const gz = gzipSync(buf, { level: 6 })
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Content-Encoding': 'gzip',
+      Vary: 'Accept-Encoding',
+      'Cache-Control': cacheControl,
+      'Content-Length': String(gz.byteLength),
+    })
+    res.end(gz)
+    return true
+  }
+  res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': cacheControl, 'Content-Length': String(buf.byteLength) })
   res.end(buf)
   return true
 }
@@ -587,7 +620,7 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
     const path = url.pathname
 
-    if (req.method === 'GET' && (await tryServePublicStatic(path, res))) {
+    if (req.method === 'GET' && (await tryServePublicStatic(path, res, req))) {
       return
     }
 
@@ -726,7 +759,37 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/sessions') {
       const sessions = await transcript.listSessions()
-      return sendJson(res, 200, { ok: true, activeSessionId: sessionId, sessions })
+      return sendJson(res, 200, { ok: true, activeSessionId: sessionId, sessions }, req)
+    }
+
+    if (req.method === 'DELETE' && path === '/api/sessions') {
+      const targetId = (url.searchParams.get('id') || '').trim()
+      if (!targetId || !/^[\w-]{4,80}$/.test(targetId)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid session id' })
+      }
+      if (running && targetId === sessionId) {
+        return sendJson(res, 409, { ok: false, error: 'Cannot delete the active session while a turn is running. Stop it first.' })
+      }
+      await transcript.deleteSession(targetId)
+      statsBySession.delete(targetId)
+      await rm(join(STATS_DIR, `${targetId}.json`), { force: true }).catch(() => undefined)
+      await rm(relayLog.filePath(targetId), { force: true }).catch(() => undefined)
+      const remaining = await transcript.listSessions()
+      let switched = false
+      if (targetId === sessionId) {
+        sessionId = remaining[0]?.id || randomUUID()
+        await writeFile(STATE_FILE, JSON.stringify({ sessionId }), 'utf8')
+        switched = true
+      }
+      const records = switched ? await transcript.read(sessionId) : undefined
+      return sendJson(res, 200, {
+        ok: true,
+        deletedId: targetId,
+        activeSessionId: sessionId,
+        switched,
+        sessions: remaining,
+        ...(records ? { records, stats: getStats(sessionId) } : {}),
+      }, req)
     }
 
     if (req.method === 'POST' && path === '/api/session/switch') {
@@ -785,8 +848,19 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/relay/log') {
       const sid = url.searchParams.get('sessionId') || sessionId
-      const entries = await relayLog.read(sid)
-      return sendJson(res, 200, { ok: true, sessionId: sid, file: relayLog.filePath(sid), entries })
+      const limitParam = url.searchParams.get('limit')
+      const limit = limitParam !== null ? Number(limitParam) : 300
+      const allEntries = await relayLog.read(sid)
+      const total = allEntries.length
+      const entries = Number.isFinite(limit) && limit > 0 && total > limit ? allEntries.slice(-limit) : allEntries
+      return sendJson(res, 200, {
+        ok: true,
+        sessionId: sid,
+        file: relayLog.filePath(sid),
+        entries,
+        total,
+        hasMore: entries.length < total,
+      }, req)
     }
 
     if (req.method === 'GET' && path === '/api/relay/settings') {
@@ -959,7 +1033,21 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/skills') {
       const health = await getPodHealthSafe()
       const skills = await getMergedSkills(health)
-      return sendJson(res, 200, { ok: true, skills })
+      const metaOnly = url.searchParams.get('metaOnly') === '1'
+      const out = metaOnly
+        ? skills.map((s) => ({ name: s.name, description: s.description, path: s.path, scope: s.scope, content: '' }))
+        : skills
+      return sendJson(res, 200, { ok: true, skills: out }, req)
+    }
+
+    if (req.method === 'GET' && path === '/api/skills/content') {
+      const name = (url.searchParams.get('name') || '').trim()
+      const skillPath = (url.searchParams.get('path') || '').trim()
+      const health = await getPodHealthSafe()
+      const skills = await getMergedSkills(health)
+      const found = skills.find((s) => (skillPath && s.path === skillPath) || (name && s.name === name))
+      if (!found) return sendJson(res, 404, { ok: false, error: 'Skill not found' })
+      return sendJson(res, 200, { ok: true, skill: found }, req)
     }
 
     if (req.method === 'GET' && path === '/api/plugins') {
@@ -1094,7 +1182,13 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && path === '/api/files/tree') {
-      return sendJson(res, 200, await pod.tree(4))
+      const depth = Number(url.searchParams.get('depth') || 2)
+      const subPath = url.searchParams.get('path') || undefined
+      return sendJson(res, 200, await pod.tree(Number.isFinite(depth) ? depth : 2, subPath), req)
+    }
+
+    if (req.method === 'GET' && path === '/api/reports') {
+      return sendJson(res, 200, await pod.reports(), req)
     }
 
     if (req.method === 'POST' && path === '/api/files/read') {
@@ -1155,9 +1249,151 @@ const server = createServer(async (req, res) => {
   }
 })
 
-const wss = new WebSocketServer({ server, path: '/ws' })
+type LiveVisualState = {
+  relayPhase: 'idle' | 'brains_running' | 'output_rendering'
+  activeBusEdge: string | null
+  activeBrain: 'cerberus-1' | 'cerberus-2' | 'cerberus-3' | 'output' | null
+  activeAction: string
+  currentToolCall: string | null
+  turnId: string | null
+  updatedAt: number
+}
+
+const liveVisualState: LiveVisualState = {
+  relayPhase: 'idle',
+  activeBusEdge: null,
+  activeBrain: null,
+  activeAction: 'Standing by',
+  currentToolCall: null,
+  turnId: null,
+  updatedAt: Date.now(),
+}
+
+function tierToBrainId(tier?: unknown): 'cerberus-1' | 'cerberus-2' | 'cerberus-3' | null {
+  if (tier === 'tier1') return 'cerberus-1'
+  if (tier === 'tier2') return 'cerberus-2'
+  if (tier === 'tier3') return 'cerberus-3'
+  return null
+}
+
+function trackLiveVisualEvent(ev: Record<string, unknown>): void {
+  const t = ev.t
+  const now = Date.now()
+  if (t === 'relay_turn_start' || t === 'turn_start') {
+    liveVisualState.relayPhase = 'brains_running'
+    liveVisualState.activeBusEdge = null
+    liveVisualState.activeBrain = 'cerberus-1'
+    liveVisualState.activeAction = 'Triage & routing...'
+    liveVisualState.currentToolCall = null
+    liveVisualState.turnId = typeof ev.turnId === 'string' ? ev.turnId : liveVisualState.turnId
+    liveVisualState.updatedAt = now
+  } else if (t === 'relay_unit_start') {
+    const brain = tierToBrainId(ev.tier)
+    if (brain) {
+      liveVisualState.relayPhase = 'brains_running'
+      liveVisualState.activeBusEdge = null
+      liveVisualState.activeBrain = brain
+      liveVisualState.activeAction = `Active (${String(ev.model || brain)})`
+      liveVisualState.currentToolCall = null
+      liveVisualState.updatedAt = now
+    }
+  } else if (t === 'relay_handover') {
+    const fromB = tierToBrainId(ev.from)
+    const toB = tierToBrainId(ev.to)
+    liveVisualState.relayPhase = 'brains_running'
+    liveVisualState.activeBusEdge = fromB && toB ? `${fromB}->${toB}` : null
+    liveVisualState.activeBrain = toB ?? liveVisualState.activeBrain
+    liveVisualState.activeAction = `Handover ${fromB ?? ''} -> ${toB ?? ''}`.trim()
+    liveVisualState.currentToolCall = null
+    liveVisualState.updatedAt = now
+  } else if (t === 'relay_output_start') {
+    const fromB = tierToBrainId(ev.from)
+    liveVisualState.relayPhase = 'output_rendering'
+    liveVisualState.activeBusEdge = fromB ? `${fromB}->output` : 'cerberus-1->output'
+    liveVisualState.activeBrain = 'output'
+    liveVisualState.activeAction = 'Synthesizing final response...'
+    liveVisualState.currentToolCall = null
+    liveVisualState.updatedAt = now
+  } else if (t === 'tool_start') {
+    const brain = tierToBrainId(ev.tier)
+    if (brain) liveVisualState.activeBrain = brain
+    const toolName = String(ev.name || 'tool')
+    liveVisualState.activeAction = `Running ${toolName}()`
+    liveVisualState.currentToolCall = `${toolName}()`
+    liveVisualState.updatedAt = now
+  } else if (t === 'tool_done' || t === 'tool_result') {
+    liveVisualState.currentToolCall = null
+    liveVisualState.updatedAt = now
+  } else if (t === 'turn_done') {
+    liveVisualState.relayPhase = 'idle'
+    liveVisualState.activeBusEdge = null
+    liveVisualState.activeBrain = null
+    liveVisualState.activeAction = 'Standing by'
+    liveVisualState.currentToolCall = null
+    liveVisualState.updatedAt = now
+  }
+}
+
+const wss = new WebSocketServer({ noServer: true })
+const termWss = new WebSocketServer({ noServer: true })
+
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+  if (url.pathname === '/ws') {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req)
+    })
+    return
+  }
+  if (url.pathname === '/ws/terminal') {
+    termWss.handleUpgrade(req, socket, head, (clientWs) => {
+      const podWsUrl = `${POD_URL.replace(/^http/i, 'ws').replace(/\/+$/, '')}/ws/terminal${url.search}`
+      const upstream = new WebSocket(podWsUrl, {
+        headers: { 'X-Pod-Token': POD_TOKEN },
+      })
+      const pending: Array<string> = []
+
+      upstream.on('open', () => {
+        for (const msg of pending) upstream.send(msg)
+        pending.length = 0
+      })
+
+      upstream.on('message', (data, isBinary) => {
+        if (clientWs.readyState === 1) {
+          clientWs.send(isBinary ? data : data.toString('utf8'))
+        }
+      })
+
+      upstream.on('close', (code, reason) => {
+        if (clientWs.readyState === 1) {
+          clientWs.close(code >= 1000 && code < 5000 ? code : 1000, reason.toString('utf8'))
+        }
+      })
+
+      upstream.on('error', (err) => {
+        if (clientWs.readyState === 1) {
+          clientWs.send(JSON.stringify({ t: 'output', data: `\r\n[pod terminal connection failed: ${err.message}]\r\n` }))
+          clientWs.close(1011, 'Upstream pod terminal error')
+        }
+      })
+
+      clientWs.on('message', (data) => {
+        const text = data.toString('utf8')
+        if (upstream.readyState === 1) upstream.send(text)
+        else if (upstream.readyState === 0 && pending.length < 64) pending.push(text)
+      })
+
+      clientWs.on('close', () => {
+        if (upstream.readyState === 0 || upstream.readyState === 1) upstream.close()
+      })
+    })
+    return
+  }
+  socket.destroy()
+})
 
 function broadcast(ev: HarnessEvent | Record<string, unknown>): void {
+  trackLiveVisualEvent(ev as Record<string, unknown>)
   const payload = JSON.stringify(ev)
   for (const client of wss.clients) {
     if (client.readyState === 1) client.send(payload)
@@ -1175,7 +1411,16 @@ mcpHub.onChange(broadcastMcpState)
 capabilityRegistry.onChange(broadcastMcpState)
 
 wss.on('connection', (ws: WebSocket) => {
-  ws.send(JSON.stringify({ t: 'hello', running, sessionId, engine, stats: getStats(sessionId) }))
+  ws.send(
+    JSON.stringify({
+      t: 'hello',
+      running,
+      sessionId,
+      engine,
+      stats: getStats(sessionId),
+      liveState: running ? liveVisualState : null,
+    }),
+  )
   ws.send(JSON.stringify({ t: 'boot_update', boot: bootState }))
 
   ws.on('message', async (raw) => {
