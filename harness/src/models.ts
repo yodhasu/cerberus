@@ -1,5 +1,6 @@
 import { query } from '@anthropic-ai/claude-agent-sdk'
 import { mkdir } from 'node:fs/promises'
+import { resolveClaudeExecutable } from './claude-auth.ts'
 import { MODEL_CATALOG } from './providers/catalog.ts'
 import { defaultBaseUrlFor, resolveApiKeyForProvider } from './providers/index.ts'
 import type { ProviderKind } from './providers/types.ts'
@@ -28,20 +29,37 @@ type ModelRow = { id?: unknown; name?: unknown; display_name?: unknown; supporte
 /**
  * Queries the provider's /models endpoint with the active API key (ported from waifufy-code/link/src/harness/providers/models.ts).
  */
+const EMBEDDING_CATALOG_FALLBACK: Record<string, DetectedModel[]> = {
+  gemini: [
+    { id: 'gemini-embedding-2', displayName: 'Gemini Embedding 2 (Multimodal)', description: 'Unified text/multimodal embedding (768/1536/3072d)', provider: 'gemini' },
+    { id: 'gemini-embedding-001', displayName: 'Gemini Embedding 001 (Text)', description: 'Text-only embedding model', provider: 'gemini' },
+  ],
+  'openai-chat': [
+    { id: 'text-embedding-3-small', displayName: 'text-embedding-3-small', provider: 'openai-chat' },
+    { id: 'text-embedding-3-large', displayName: 'text-embedding-3-large', provider: 'openai-chat' },
+  ],
+}
+
 export async function detectApiModels(opts: {
   provider: ProviderKind
   baseUrl?: string
   apiKey?: string
+  kind?: 'chat' | 'embedding'
 }): Promise<{ ok: boolean; models: DetectedModel[]; source: 'live' | 'catalog'; error?: string }> {
+  const kind = opts.kind ?? 'chat'
+  const fallbackList = () =>
+    kind === 'embedding'
+      ? (EMBEDDING_CATALOG_FALLBACK[opts.provider] ?? EMBEDDING_CATALOG_FALLBACK['openai-chat']!)
+      : MODEL_CATALOG.filter((m) => m.provider === opts.provider).map((m) => ({
+          id: m.id,
+          displayName: m.displayName,
+          description: m.description,
+          provider: opts.provider,
+        }))
+
   const apiKey = opts.apiKey || resolveApiKeyForProvider(opts.provider)
   if (!apiKey) {
-    const fallback = MODEL_CATALOG.filter((m) => m.provider === opts.provider).map((m) => ({
-      id: m.id,
-      displayName: m.displayName,
-      description: m.description,
-      provider: opts.provider,
-    }))
-    return { ok: false, models: fallback, source: 'catalog', error: `No API key configured for ${opts.provider}.` }
+    return { ok: false, models: fallbackList(), source: 'catalog', error: `No API key configured for ${opts.provider}.` }
   }
 
   const base = (opts.baseUrl || defaultBaseUrlFor(opts.provider)).trim().replace(/\/+$/, '')
@@ -62,13 +80,18 @@ export async function detectApiModels(opts: {
     const rows: DetectedModel[] =
       opts.provider === 'gemini'
         ? (body.models ?? [])
-            .filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes('generateContent'))
+            .filter((m) => {
+              const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : []
+              if (kind === 'embedding') return methods.includes('embedContent') || /embedding/i.test(String(m.name ?? ''))
+              return !methods.length || methods.includes('generateContent')
+            })
             .map((m) => {
               const id = String(m.name ?? '').replace(/^models\//, '')
               return { id, displayName: String(m.display_name || id), provider: opts.provider }
             })
         : (body.data ?? [])
             .filter((m) => typeof m.id === 'string' && m.id.trim())
+            .filter((m) => (kind === 'embedding' ? /embed/i.test(String(m.id)) : true))
             .map((m) => ({
               id: String(m.id),
               displayName: typeof m.display_name === 'string' && m.display_name ? m.display_name : String(m.id),
@@ -80,17 +103,11 @@ export async function detectApiModels(opts: {
       if (r.id && !dedup.has(r.id)) dedup.set(r.id, r)
     }
     const models = [...dedup.values()].sort((a, b) => a.id.localeCompare(b.id))
-    return { ok: true, models, source: 'live' }
+    return { ok: true, models: models.length ? models : fallbackList(), source: models.length ? 'live' : 'catalog' }
   } catch (e) {
-    const fallback = MODEL_CATALOG.filter((m) => m.provider === opts.provider).map((m) => ({
-      id: m.id,
-      displayName: m.displayName,
-      description: m.description,
-      provider: opts.provider,
-    }))
     return {
       ok: false,
-      models: fallback,
+      models: fallbackList(),
       source: 'catalog',
       error: e instanceof Error ? e.message : String(e),
     }
@@ -135,6 +152,7 @@ export async function detectClaudeSdkModels(
       prompt: emptyPrompt(),
       options: {
         cwd: claudeCwd,
+        pathToClaudeCodeExecutable: resolveClaudeExecutable(),
         disallowedTools: ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'],
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,

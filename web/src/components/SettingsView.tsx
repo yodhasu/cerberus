@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { ArrowUp, Flame, Folder, FolderOpen, RotateCcw, Save } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { ArrowUp, Database, Flame, Folder, FolderOpen, RefreshCw, RotateCcw, Save, Zap } from 'lucide-react'
 import {
   EngineMode,
   ProviderKind,
@@ -36,12 +36,41 @@ type DraftUnit = {
   customCapabilities: string
 }
 
+type DraftEmbedding = {
+  enabled: boolean
+  provider: 'gemini' | 'openai-compatible'
+  model: string
+  dimensions: 768 | 1536 | 3072
+  baseUrl: string
+  apiKey: string
+  clearApiKey: boolean
+}
+
+type DetectedModelRow = {
+  id: string
+  displayName: string
+  description?: string
+}
+
+type ModelDetectState = {
+  loading: boolean
+  source: 'live' | 'catalog' | 'idle'
+  models: DetectedModelRow[]
+  error?: string
+}
+
+type DetectKey = RelayUnitId | 'embedding'
+
+const CUSTOM_SENTINEL = '__custom__'
+
 const UNIT_META: Array<{ id: RelayUnitId; title: string; allowClaude: boolean; hasPolicy: boolean }> = [
   { id: 'tier1', title: 'HEAD 1 · CERBERUS-1 (Triage & Simple Ops)', allowClaude: true, hasPolicy: true },
   { id: 'tier2', title: 'HEAD 2 · CERBERUS-2 (Workhorse Execution)', allowClaude: true, hasPolicy: true },
   { id: 'tier3', title: 'HEAD 3 · CERBERUS-3 (Deep RCA & Analytics)', allowClaude: true, hasPolicy: true },
   { id: 'output', title: 'OUTPUT UNIT (Persona Voice Renderer)', allowClaude: false, hasPolicy: false },
 ]
+
+const EMPTY_DETECT: ModelDetectState = { loading: false, source: 'idle', models: [] }
 
 export function SettingsView({
   relaySettings,
@@ -61,6 +90,30 @@ export function SettingsView({
     tier3: { backend: 'claude-sdk', provider: 'anthropic', model: 'opus', reasoningEffort: 'high', baseUrl: '', maxSteps: 25, apiKey: '', clearApiKey: false, customPolicy: '', customCapabilities: '' },
     output: { backend: 'provider-api', provider: 'openai-responses', model: 'gpt-6-luna', reasoningEffort: 'low', baseUrl: 'https://api.openai.com/v1', maxSteps: 1, apiKey: '', clearApiKey: false, customPolicy: '', customCapabilities: '' },
   })
+  const [embedding, setEmbedding] = useState<DraftEmbedding>({
+    enabled: true,
+    provider: 'gemini',
+    model: 'gemini-embedding-2',
+    dimensions: 1536,
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    apiKey: '',
+    clearApiKey: false,
+  })
+  const [detected, setDetected] = useState<Record<DetectKey, ModelDetectState>>({
+    tier1: EMPTY_DETECT,
+    tier2: EMPTY_DETECT,
+    tier3: EMPTY_DETECT,
+    output: EMPTY_DETECT,
+    embedding: EMPTY_DETECT,
+  })
+  const [customModelMode, setCustomModelMode] = useState<Record<DetectKey, boolean>>({
+    tier1: false,
+    tier2: false,
+    tier3: false,
+    output: false,
+    embedding: false,
+  })
+  const [embTest, setEmbTest] = useState<{ running: boolean; ok?: boolean; text?: string }>({ running: false })
   const [statusMsg, setStatusMsg] = useState('Synced')
   const [statusTone, setStatusTone] = useState<'ok' | 'warn' | 'err'>('ok')
 
@@ -72,13 +125,73 @@ export function SettingsView({
   const [browseDirs, setBrowseDirs] = useState<Array<{ name: string; path: string }>>([])
   const [browseErr, setBrowseErr] = useState('')
 
+  const detectModelsFor = useCallback(
+    async (
+      key: DetectKey,
+      opts: {
+        backend: 'claude-sdk' | 'provider-api'
+        provider?: ProviderKind | 'openai-compatible'
+        baseUrl?: string
+        apiKey?: string
+        kind?: 'chat' | 'embedding'
+        refresh?: boolean
+      },
+    ) => {
+      setDetected((prev) => ({
+        ...prev,
+        [key]: { ...prev[key], loading: true, error: undefined },
+      }))
+      try {
+        const res = await fetch('/api/models/detect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            unitId: key,
+            backend: opts.backend,
+            provider: opts.provider,
+            baseUrl: opts.baseUrl,
+            ...(opts.apiKey?.trim() ? { apiKey: opts.apiKey.trim() } : {}),
+            kind: opts.kind ?? (key === 'embedding' ? 'embedding' : 'chat'),
+            refresh: opts.refresh === true,
+          }),
+        })
+        const data = (await res.json()) as {
+          ok?: boolean
+          source?: 'live' | 'catalog'
+          models?: DetectedModelRow[]
+          error?: string
+        }
+        setDetected((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            source: data.source ?? 'catalog',
+            models: Array.isArray(data.models) ? data.models : [],
+            error: data.ok ? undefined : data.error,
+          },
+        }))
+      } catch (e) {
+        setDetected((prev) => ({
+          ...prev,
+          [key]: {
+            ...prev[key],
+            loading: false,
+            source: 'catalog',
+            error: e instanceof Error ? e.message : 'Model detect failed',
+          },
+        }))
+      }
+    },
+    [],
+  )
+
   useEffect(() => {
     if (!relaySettings) return
     setEngine(relaySettings.engine)
     setMaxHandovers(relaySettings.maxHandoversPerTurn)
     setPrewarm(relaySettings.prewarmClaudePool)
     setPersona(relaySettings.persona)
-    setUnits({
+    const nextUnits: Record<RelayUnitId, DraftUnit> = {
       tier1: {
         backend: relaySettings.units.tier1.backend,
         provider: relaySettings.units.tier1.provider,
@@ -127,8 +240,32 @@ export function SettingsView({
         customPolicy: '',
         customCapabilities: '',
       },
+    }
+    setUnits(nextUnits)
+
+    const nextEmb: DraftEmbedding = {
+      enabled: relaySettings.embedding?.enabled ?? true,
+      provider: relaySettings.embedding?.provider ?? 'gemini',
+      model: relaySettings.embedding?.model || 'gemini-embedding-2',
+      dimensions: relaySettings.embedding?.dimensions ?? 1536,
+      baseUrl: relaySettings.embedding?.baseUrl || 'https://generativelanguage.googleapis.com',
+      apiKey: '',
+      clearApiKey: false,
+    }
+    setEmbedding(nextEmb)
+
+    // Auto-detect available models for all 4 units + embedding on load
+    for (const id of ['tier1', 'tier2', 'tier3', 'output'] as const) {
+      const u = nextUnits[id]
+      void detectModelsFor(id, { backend: u.backend, provider: u.provider, baseUrl: u.baseUrl })
+    }
+    void detectModelsFor('embedding', {
+      backend: 'provider-api',
+      provider: nextEmb.provider,
+      baseUrl: nextEmb.baseUrl,
+      kind: 'embedding',
     })
-  }, [relaySettings])
+  }, [relaySettings, detectModelsFor])
 
   useEffect(() => {
     if (workspaceConfig?.workspaceRoot) {
@@ -137,7 +274,64 @@ export function SettingsView({
   }, [workspaceConfig?.workspaceRoot])
 
   const patchUnit = (id: RelayUnitId, patch: Partial<DraftUnit>) => {
-    setUnits((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }))
+    setUnits((prev) => {
+      const updated = { ...prev[id], ...patch }
+      if ('backend' in patch || 'provider' in patch) {
+        void detectModelsFor(id, {
+          backend: updated.backend,
+          provider: updated.provider,
+          baseUrl: updated.baseUrl,
+          apiKey: updated.apiKey,
+        })
+      }
+      return { ...prev, [id]: updated }
+    })
+  }
+
+  const patchEmbedding = (patch: Partial<DraftEmbedding>) => {
+    setEmbedding((prev) => {
+      const next = { ...prev, ...patch }
+      if (patch.provider === 'gemini' && (!prev.baseUrl || prev.baseUrl.includes('openai.com'))) {
+        next.baseUrl = 'https://generativelanguage.googleapis.com'
+      } else if (patch.provider === 'openai-compatible' && prev.baseUrl.includes('googleapis.com')) {
+        next.baseUrl = 'https://api.openai.com/v1'
+      }
+      if ('provider' in patch) {
+        void detectModelsFor('embedding', {
+          backend: 'provider-api',
+          provider: next.provider,
+          baseUrl: next.baseUrl,
+          apiKey: next.apiKey,
+          kind: 'embedding',
+        })
+      }
+      return next
+    })
+  }
+
+  const handleTestEmbedding = async () => {
+    setEmbTest({ running: true, text: 'Testing...' })
+    try {
+      const res = await fetch('/api/embedding/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: embedding.provider,
+          model: embedding.model,
+          dimensions: embedding.dimensions,
+          baseUrl: embedding.baseUrl,
+          ...(embedding.apiKey.trim() ? { apiKey: embedding.apiKey.trim() } : {}),
+        }),
+      })
+      const data = (await res.json()) as { ok: boolean; model?: string; dimensions?: number; latencyMs?: number; error?: string }
+      if (data.ok) {
+        setEmbTest({ running: false, ok: true, text: `OK · ${data.dimensions}d · ${data.latencyMs}ms` })
+      } else {
+        setEmbTest({ running: false, ok: false, text: data.error || 'Probe failed' })
+      }
+    } catch (e) {
+      setEmbTest({ running: false, ok: false, text: e instanceof Error ? e.message : 'Probe failed' })
+    }
   }
 
   const handleSave = async () => {
@@ -163,6 +357,14 @@ export function SettingsView({
         maxHandoversPerTurn: maxHandovers,
         prewarmClaudePool: prewarm,
         persona,
+        embedding: {
+          enabled: embedding.enabled,
+          provider: embedding.provider,
+          model: embedding.model,
+          dimensions: embedding.dimensions,
+          baseUrl: embedding.baseUrl,
+          ...(embedding.clearApiKey ? { clearApiKey: true } : embedding.apiKey.trim() ? { apiKey: embedding.apiKey.trim() } : {}),
+        },
         units: serializedUnits,
       })
       setStatusTone('ok')
@@ -215,6 +417,95 @@ export function SettingsView({
       setStatusTone('err')
       setStatusMsg(e instanceof Error ? e.message : 'Reset failed')
     }
+  }
+
+  const renderModelPicker = (
+    key: DetectKey,
+    value: string,
+    onChange: (nextModel: string) => void,
+    onRefresh: () => void,
+    label = 'Model',
+  ) => {
+    const det = detected[key]
+    const inList = det.models.some((m) => m.id === value)
+    const isCustom = customModelMode[key] || (det.models.length > 0 && !inList && Boolean(value))
+    const badge = det.loading
+      ? 'detecting...'
+      : det.source === 'live'
+        ? `${det.models.length} live`
+        : det.models.length
+          ? `${det.models.length} catalog`
+          : 'manual'
+
+    return (
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-[10px] text-[#8E98A8] uppercase">{label}</span>
+          <div className="flex items-center gap-1.5">
+            <span
+              title={det.error || undefined}
+              className={`text-[9.5px] font-mono-tabular ${
+                det.source === 'live' ? 'text-[#49D698]' : det.error ? 'text-[#F79A43]' : 'text-[#677284]'
+              }`}
+            >
+              {badge}
+            </span>
+            <button
+              type="button"
+              title="Re-detect available models"
+              onClick={onRefresh}
+              disabled={det.loading}
+              className="text-[#8E98A8] hover:text-[#F79A43] disabled:opacity-40 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${det.loading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+        {det.models.length > 0 && !isCustom ? (
+          <select
+            value={inList ? value : CUSTOM_SENTINEL}
+            onChange={(e) => {
+              if (e.target.value === CUSTOM_SENTINEL) {
+                setCustomModelMode((prev) => ({ ...prev, [key]: true }))
+              } else {
+                setCustomModelMode((prev) => ({ ...prev, [key]: false }))
+                onChange(e.target.value)
+              }
+            }}
+            className="w-full px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
+          >
+            {det.models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.displayName && m.displayName !== m.id ? `${m.displayName} (${m.id})` : m.id}
+              </option>
+            ))}
+            <option value={CUSTOM_SENTINEL}>Custom model ID...</option>
+          </select>
+        ) : (
+          <div className="flex gap-1">
+            <input
+              value={value}
+              onChange={(e) => onChange(e.target.value)}
+              placeholder="Model ID..."
+              className="flex-1 min-w-0 px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
+            />
+            {det.models.length > 0 && (
+              <button
+                type="button"
+                title="Pick from detected models"
+                onClick={() => {
+                  setCustomModelMode((prev) => ({ ...prev, [key]: false }))
+                  if (!inList && det.models[0]) onChange(det.models[0].id)
+                }}
+                className="px-2 py-1 text-[10px] border border-[#263040] bg-[#10141C] text-[#98A3B3] hover:text-[#E6EAF0] cursor-pointer"
+              >
+                List
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -404,6 +695,143 @@ export function SettingsView({
         )}
       </section>
 
+      {/* Memory & RAG Embedding Config (Gemini Embedding 2) */}
+      <section className="p-3.5 bg-[#0D1117] border border-[#34BDF2]/45 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1B222E]">
+          <h3 className="font-display text-xs font-bold tracking-[0.12em] text-[#6EE0FF] uppercase flex items-center gap-1.5">
+            <Database className="w-4 h-4" />
+            <span>Memory &amp; RAG Embedding (Ontology Graph)</span>
+          </h3>
+          <div className="flex items-center gap-2">
+            <label className="flex items-center gap-1.5 text-[11px] font-mono-tabular text-[#98A3B3] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={embedding.enabled}
+                onChange={(e) => patchEmbedding({ enabled: e.target.checked })}
+              />
+              <span>Enabled</span>
+            </label>
+            <span
+              className={`text-[10.5px] font-mono-tabular px-2 py-0.5 border ${
+                embedding.clearApiKey
+                  ? 'border-[#E87D24]/60 text-[#F79A43]'
+                  : relaySettings?.embedding?.hasApiKey
+                    ? 'border-[#2EB87C]/70 text-[#49D698]'
+                    : 'border-[#D44B4B]/70 text-[#F06A6A]'
+              }`}
+            >
+              {embedding.clearApiKey
+                ? 'Will Clear'
+                : relaySettings?.embedding?.hasApiKey
+                  ? relaySettings.embedding.apiKeyPreview || 'Key Set'
+                  : 'No Key'}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs font-mono-tabular">
+          <label className="space-y-1">
+            <span className="text-[10px] text-[#8E98A8] uppercase block">Provider</span>
+            <select
+              value={embedding.provider}
+              onChange={(e) => patchEmbedding({ provider: e.target.value as DraftEmbedding['provider'] })}
+              className="w-full px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
+            >
+              <option value="gemini">Gemini API (gemini-embedding-2)</option>
+              <option value="openai-compatible">OpenAI-Compatible (/embeddings)</option>
+            </select>
+          </label>
+
+          {renderModelPicker(
+            'embedding',
+            embedding.model,
+            (nextModel) => patchEmbedding({ model: nextModel }),
+            () =>
+              void detectModelsFor('embedding', {
+                backend: 'provider-api',
+                provider: embedding.provider,
+                baseUrl: embedding.baseUrl,
+                apiKey: embedding.apiKey,
+                kind: 'embedding',
+                refresh: true,
+              }),
+            'Embedding Model',
+          )}
+
+          <label className="space-y-1">
+            <span className="text-[10px] text-[#8E98A8] uppercase block">Dimensions (MRL)</span>
+            <select
+              value={embedding.dimensions}
+              onChange={(e) => patchEmbedding({ dimensions: Number(e.target.value) as 768 | 1536 | 3072 })}
+              className="w-full px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
+            >
+              <option value={768}>768 (compact)</option>
+              <option value={1536}>1536 (recommended)</option>
+              <option value={3072}>3072 (max fidelity)</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-[10px] text-[#8E98A8] uppercase block">Base URL</span>
+            <input
+              value={embedding.baseUrl}
+              onChange={(e) => patchEmbedding({ baseUrl: e.target.value })}
+              onBlur={() =>
+                void detectModelsFor('embedding', {
+                  backend: 'provider-api',
+                  provider: embedding.provider,
+                  baseUrl: embedding.baseUrl,
+                  apiKey: embedding.apiKey,
+                  kind: 'embedding',
+                })
+              }
+              placeholder="https://generativelanguage.googleapis.com"
+              className="w-full px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
+            />
+          </label>
+
+          <div className="sm:col-span-2 lg:col-span-4 space-y-1">
+            <span className="text-[10px] text-[#8E98A8] uppercase block">
+              Embedding API Key (saved in relay-settings.json; falls back to GEMINI_API_KEY env)
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              <input
+                type="password"
+                value={embedding.apiKey}
+                onChange={(e) => patchEmbedding({ apiKey: e.target.value, clearApiKey: false })}
+                placeholder={relaySettings?.embedding?.hasApiKey ? 'Saved — enter new key to replace' : 'Paste Gemini API key...'}
+                className="flex-1 min-w-[200px] px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
+              />
+              <button
+                type="button"
+                onClick={() => void handleTestEmbedding()}
+                disabled={embTest.running}
+                className="px-2.5 py-1 border border-[#34BDF2]/60 bg-[#0E2433] text-[#6EE0FF] hover:bg-[#143347] disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+              >
+                <Zap className="w-3 h-3" />
+                <span>{embTest.running ? 'Testing...' : 'Test Connection'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => patchEmbedding({ apiKey: '', clearApiKey: true })}
+                className="px-2.5 py-1 border border-[#263040] bg-[#10141C] text-[#98A3B3] hover:text-[#F06A6A] cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+            {embTest.text && (
+              <div
+                className={`text-[11px] font-mono-tabular ${
+                  embTest.ok ? 'text-[#49D698]' : embTest.running ? 'text-[#F79A43]' : 'text-[#F06A6A]'
+                }`}
+              >
+                {embTest.text}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* 4 Unit Config Cards */}
       <section className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {UNIT_META.map((m) => {
@@ -482,14 +910,20 @@ export function SettingsView({
                   </label>
                 )}
 
-                <label className="space-y-1">
-                  <span className="text-[10px] text-[#8E98A8] uppercase block">Model ID</span>
-                  <input
-                    value={u.model}
-                    onChange={(e) => patchUnit(m.id, { model: e.target.value })}
-                    className="w-full px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
-                  />
-                </label>
+                {renderModelPicker(
+                  m.id,
+                  u.model,
+                  (nextModel) => patchUnit(m.id, { model: nextModel }),
+                  () =>
+                    void detectModelsFor(m.id, {
+                      backend: u.backend,
+                      provider: u.provider,
+                      baseUrl: u.baseUrl,
+                      apiKey: u.apiKey,
+                      refresh: true,
+                    }),
+                  'Model ID',
+                )}
 
                 <label className="space-y-1">
                   <span className="text-[10px] text-[#8E98A8] uppercase block">Reasoning Effort</span>
@@ -513,6 +947,14 @@ export function SettingsView({
                       <input
                         value={u.baseUrl}
                         onChange={(e) => patchUnit(m.id, { baseUrl: e.target.value })}
+                        onBlur={() =>
+                          void detectModelsFor(m.id, {
+                            backend: u.backend,
+                            provider: u.provider,
+                            baseUrl: u.baseUrl,
+                            apiKey: u.apiKey,
+                          })
+                        }
                         placeholder="https://api.deepseek.com/v1"
                         className="w-full px-2 py-1.5 bg-[#07090C] border border-[#263040] text-[#E6EAF0]"
                       />

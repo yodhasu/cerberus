@@ -8,6 +8,7 @@ import { gzipSync } from 'node:zlib'
 import { WebSocket, WebSocketServer } from 'ws'
 import { BrainCapabilityRegistry } from './capabilities.ts'
 import { getClaudeAuthStatus, startClaudeLogin } from './claude-auth.ts'
+import { ensureClaudeUpdated, resolveInitialClaudePath } from './claude-updater.ts'
 import {
   formatClaudeInstructionsBlock,
   loadClaudeInstructions,
@@ -19,6 +20,9 @@ import { ClaudeStandbyPool } from './claude-pool.ts'
 import { buildWorkspaceSystemPrompt, runAgentTurn, type HarnessConfig } from './loop.ts'
 import { McpHub, type McpServerConfig } from './mcp-hub.ts'
 import { detectApiModels, detectClaudeSdkModels, probeProviderCredits } from './models.ts'
+import { testEmbeddingConnection } from './embeddings.ts'
+import { HistoryGraphStore } from './history-graph.ts'
+import { scoreCerberusTurn, toYaml, TrajectoryScorerStore } from './trajectory-scorer.ts'
 import { WorkspaceClient, type PodHealth } from './pod-client.ts'
 import { generateProtocolWithModel, ProtocolStore, type ProtocolDef } from './protocols.ts'
 import { defaultBaseUrlFor, resolveApiKeyForProvider } from './providers/index.ts'
@@ -30,6 +34,7 @@ import {
   loadPersistedRelaySettings,
   maskApiKey,
   readOutputPersona,
+  resolveEmbeddingApiKey,
   resolveUnitApiKey,
   savePersistedRelaySettings,
   writeOutputPersona,
@@ -63,6 +68,7 @@ const MCP_BRIDGE_TOKEN = randomBytes(24).toString('hex')
 
 await mkdir(HARNESS_DATA_DIR, { recursive: true })
 await mkdir(CLAUDE_CWD, { recursive: true })
+resolveInitialClaudePath(HARNESS_DATA_DIR)
 
 const pod = new WorkspaceClient(POD_URL, POD_TOKEN)
 const mcpHub = new McpHub(HARNESS_DATA_DIR)
@@ -70,6 +76,8 @@ const capabilityRegistry = new BrainCapabilityRegistry()
 const transcript = new SharedTranscriptStore(HARNESS_DATA_DIR)
 const relayConfig = createDefaultRelayConfig(HARNESS_DATA_DIR)
 const relayLog = new RelayLogStore(HARNESS_DATA_DIR)
+const historyGraph = new HistoryGraphStore(HARNESS_DATA_DIR)
+const trajectoryScorer = new TrajectoryScorerStore(HARNESS_DATA_DIR)
 const protocolStore = new ProtocolStore(HARNESS_DATA_DIR)
 let latestClaudeLimits: SessionStats['limits'] = {}
 
@@ -337,7 +345,19 @@ async function runStartupSystemCheck(): Promise<void> {
 
   // 4. AUTH & ENGINE CREDENTIALS
   setBootCheck('auth', 'running', 'Verifying credentials...')
-  pushBootLog('AUTH', 'info', 'Verifying Claude CLI OAuth and provider API credentials...')
+  pushBootLog('AUTH', 'info', 'Checking Claude CLI updates & verifying credentials...')
+  const upd = await ensureClaudeUpdated({
+    dataDir: HARNESS_DATA_DIR,
+    disabled: process.env.CLAUDE_AUTO_UPDATE === '0',
+    log: (msg) => console.log(`[claude-updater] ${msg}`),
+  })
+  if (upd.updated) {
+    pushBootLog('AUTH', 'ok', `Claude CLI auto-updated to ${upd.version}`)
+  } else if (upd.error) {
+    pushBootLog('AUTH', 'warn', `Claude CLI update failed (${upd.error}); reusing ${upd.version ?? 'bundled'}`)
+  } else {
+    pushBootLog('AUTH', 'info', `Claude CLI version ${upd.version ?? 'bundled'}`)
+  }
   const claudeAuth = await getClaudeAuthStatus()
   const tier2Key = Boolean(resolveUnitApiKey(relayConfig.units.tier2))
   const outKey = Boolean(resolveUnitApiKey(relayConfig.units.output))
@@ -712,6 +732,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/models') {
       const targetEngine = (url.searchParams.get('engine') as EngineMode) || engine
       const forceRefresh = url.searchParams.get('refresh') === '1'
+      const kind = url.searchParams.get('kind') === 'embedding' ? 'embedding' : 'chat'
       if (targetEngine === 'claude-code') {
         const result = await detectClaudeSdkModels(CLAUDE_CWD, forceRefresh)
         return sendJson(res, 200, { ...result, engine: 'claude-code', activeModel: claudeModel })
@@ -722,8 +743,226 @@ const server = createServer(async (req, res) => {
         provider: targetProvider,
         baseUrl: targetBaseUrl,
         apiKey: targetProvider === config.provider ? config.apiKey : undefined,
+        kind,
       })
       return sendJson(res, 200, { ...result, engine: 'custom', provider: targetProvider, activeModel: config.model })
+    }
+
+    // Per-unit / embedding model auto-detection (accepts draft key/baseUrl or falls back to saved unit/embedding key)
+    if (req.method === 'POST' && path === '/api/models/detect') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as {
+        unitId?: RelayUnitId | 'embedding'
+        backend?: 'claude-sdk' | 'provider-api'
+        provider?: ProviderKind | 'openai-compatible'
+        baseUrl?: string
+        apiKey?: string
+        kind?: 'chat' | 'embedding'
+        refresh?: boolean
+      }
+      if (body.backend === 'claude-sdk') {
+        const result = await detectClaudeSdkModels(CLAUDE_CWD, body.refresh === true)
+        return sendJson(res, 200, { ...result, backend: 'claude-sdk' })
+      }
+      const kind: 'chat' | 'embedding' = body.kind === 'embedding' || body.unitId === 'embedding' ? 'embedding' : 'chat'
+      let resolvedKey = body.apiKey?.trim() || undefined
+      let resolvedBase = body.baseUrl?.trim() || undefined
+      let resolvedProvider: ProviderKind =
+        body.provider === 'openai-compatible'
+          ? 'openai-chat'
+          : (body.provider as ProviderKind | undefined) || 'openai-chat'
+
+      if (body.unitId === 'embedding') {
+        if (!resolvedKey) resolvedKey = resolveEmbeddingApiKey(relayConfig.embedding)
+        if (!resolvedBase) resolvedBase = relayConfig.embedding.baseUrl
+        if (!body.provider) {
+          resolvedProvider = relayConfig.embedding.provider === 'gemini' ? 'gemini' : 'openai-chat'
+        }
+      } else if (body.unitId && body.unitId in relayConfig.units) {
+        const u = relayConfig.units[body.unitId]
+        if (!resolvedKey) resolvedKey = resolveUnitApiKey(u)
+        if (!resolvedBase) resolvedBase = u.baseUrl
+        if (!body.provider && u.provider) resolvedProvider = u.provider
+      }
+
+      const result = await detectApiModels({
+        provider: resolvedProvider,
+        baseUrl: resolvedBase,
+        apiKey: resolvedKey,
+        kind,
+      })
+      return sendJson(res, 200, { ...result, backend: 'provider-api', provider: resolvedProvider, kind })
+    }
+
+    // Live connectivity probe for the configured (or draft) embedding model
+    if (req.method === 'POST' && path === '/api/embedding/test') {
+      const buf = await readBody(req)
+      const body = JSON.parse(buf.toString('utf8') || '{}') as {
+        provider?: 'gemini' | 'openai-compatible'
+        model?: string
+        dimensions?: 768 | 1536 | 3072
+        baseUrl?: string
+        apiKey?: string
+      }
+      const probeCfg = {
+        ...relayConfig.embedding,
+        ...(body.provider ? { provider: body.provider } : {}),
+        ...(body.model?.trim() ? { model: body.model.trim() } : {}),
+        ...(body.dimensions === 768 || body.dimensions === 1536 || body.dimensions === 3072 ? { dimensions: body.dimensions } : {}),
+        ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl.trim() || undefined } : {}),
+      }
+      const result = await testEmbeddingConnection(probeCfg, body.apiKey?.trim() || undefined)
+      return sendJson(res, 200, result)
+    }
+
+    // History Graph & Paginated RAG-Ontology endpoints
+    if (req.method === 'GET' && path === '/api/history-graph/stats') {
+      return sendJson(res, 200, { ok: true, ...historyGraph.getStats() }, req)
+    }
+
+    if (req.method === 'POST' && path === '/api/history-graph/search') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as {
+        query?: string
+        sessionId?: string
+        before?: number
+        after?: number
+        hops?: number
+        topK?: number
+      }
+      if (!body.query?.trim()) return sendJson(res, 400, { ok: false, error: 'query is required' }, req)
+      const resSearch = await historyGraph.search({
+        query: body.query,
+        sessionId: body.sessionId,
+        before: body.before,
+        after: body.after,
+        hops: body.hops,
+        topK: body.topK,
+        embeddingCfg: relayConfig.embedding,
+      })
+      return sendJson(res, 200, { ok: true, ...resSearch }, req)
+    }
+
+    if (req.method === 'POST' && path === '/api/history-graph/traverse') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as {
+        nodeId?: string
+        hops?: number
+        before?: number
+        after?: number
+      }
+      if (!body.nodeId?.trim()) return sendJson(res, 400, { ok: false, error: 'nodeId is required' }, req)
+      const trav = historyGraph.traverse({
+        nodeId: body.nodeId,
+        hops: body.hops,
+        before: body.before,
+        after: body.after,
+      })
+      return sendJson(res, 200, { ok: true, ...trav }, req)
+    }
+
+    if (req.method === 'POST' && path === '/api/history-graph/backfill') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as { skipEmbedding?: boolean }
+      const r = await historyGraph.backfillFromRelayLog(relayLog, relayConfig.embedding, {
+        skipEmbedding: body.skipEmbedding === true,
+      })
+      return sendJson(res, 200, { ok: true, ...r, stats: historyGraph.getStats() }, req)
+    }
+
+    // Trajectory Scorer (/score-action) & Skill Candidate Lifecycle endpoints
+    if (req.method === 'POST' && path === '/api/score-action') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as {
+        sessionId?: string
+        turnId?: string
+        format?: 'json' | 'yaml'
+      }
+      const sid = body.sessionId || sessionId
+      const entries = await relayLog.read(sid)
+      const targetTurnId = body.turnId || [...entries].reverse().find((e) => e.kind === 'finish' || e.kind === 'output')?.turnId || entries.at(-1)?.turnId
+      if (!targetTurnId) return sendJson(res, 404, { ok: false, error: 'No turns found in session' }, req)
+      const health = await getPodHealthSafe()
+      const workspaceCwd = health?.isolationMode === 'local-process' ? health.workspaceRoot : undefined
+      const report = scoreCerberusTurn({ sessionId: sid, turnId: targetTurnId, entries, workspaceRoot: workspaceCwd })
+      trajectoryScorer.saveReport(report)
+      if (body.format === 'yaml') {
+        res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8' })
+        res.end(toYaml(report))
+        return
+      }
+      return sendJson(res, 200, { ok: true, report }, req)
+    }
+
+    if (req.method === 'GET' && path === '/api/score-reports') {
+      const id = url.searchParams.get('id')
+      if (id) {
+        const report = trajectoryScorer.getReport(id)
+        if (!report) return sendJson(res, 404, { ok: false, error: 'Report not found' }, req)
+        return sendJson(res, 200, { ok: true, report }, req)
+      }
+      return sendJson(res, 200, { ok: true, reports: trajectoryScorer.listReports() }, req)
+    }
+
+    if (req.method === 'POST' && path === '/api/score-action/all') {
+      const sessions = await relayLog.listSessions()
+      const health = await getPodHealthSafe()
+      const workspaceCwd = health?.isolationMode === 'local-process' ? health.workspaceRoot : undefined
+      let scored = 0
+      for (const sid of sessions) {
+        const entries = await relayLog.read(sid)
+        const turnIds = [...new Set(entries.map((e) => e.turnId))]
+        for (const tid of turnIds) {
+          const rep = scoreCerberusTurn({ sessionId: sid, turnId: tid, entries, workspaceRoot: workspaceCwd })
+          trajectoryScorer.saveReport(rep)
+          scored++
+        }
+      }
+      return sendJson(res, 200, { ok: true, sessions: sessions.length, scored, candidates: trajectoryScorer.listCandidates(false) }, req)
+    }
+
+    if (req.method === 'GET' && path === '/api/skill-candidates') {
+      const includeArchived = url.searchParams.get('includeArchived') === '1'
+      return sendJson(res, 200, { ok: true, candidates: trajectoryScorer.listCandidates(includeArchived) }, req)
+    }
+
+    if (req.method === 'POST' && path === '/api/skill-candidates/mark-optimized') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as { candidateId?: string }
+      if (!body.candidateId) return sendJson(res, 400, { ok: false, error: 'candidateId is required' }, req)
+      return sendJson(res, 200, trajectoryScorer.markOptimized(body.candidateId), req)
+    }
+
+    if (req.method === 'POST' && path === '/api/skill-candidates/validate') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as {
+        candidateId?: string
+        passed?: boolean
+        candidateQuality?: number
+        baselineQuality?: number
+        candidateCost?: number
+        baselineCost?: number
+        riskScore?: number
+        notes?: string
+      }
+      if (!body.candidateId) return sendJson(res, 400, { ok: false, error: 'candidateId is required' }, req)
+      const result = trajectoryScorer.recordValidation({
+        candidateId: body.candidateId,
+        passed: body.passed === true,
+        candidateQuality: body.candidateQuality ?? 0.9,
+        baselineQuality: body.baselineQuality ?? 0.85,
+        candidateCost: body.candidateCost ?? 1,
+        baselineCost: body.baselineCost ?? 2,
+        riskScore: body.riskScore ?? 0.2,
+        notes: body.notes,
+      })
+      return sendJson(res, 200, result, req)
+    }
+
+    if (req.method === 'POST' && path === '/api/skill-candidates/promote') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as { candidateId?: string }
+      if (!body.candidateId) return sendJson(res, 400, { ok: false, error: 'candidateId is required' }, req)
+      return sendJson(res, 200, trajectoryScorer.promoteCandidate(body.candidateId), req)
+    }
+
+    if (req.method === 'POST' && path === '/api/skill-candidates/deprecate') {
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as { candidateId?: string }
+      if (!body.candidateId) return sendJson(res, 400, { ok: false, error: 'candidateId is required' }, req)
+      return sendJson(res, 200, trajectoryScorer.deprecateCandidate(body.candidateId), req)
     }
 
     // Probe provider credit balance (OpenRouter / DeepSeek) + live Claude subscription quotas
@@ -865,6 +1104,7 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/relay/settings') {
       const persona = await readOutputPersona(relayConfig.personaFile)
+      const embKey = resolveEmbeddingApiKey(relayConfig.embedding)
       return sendJson(res, 200, {
         ok: true,
         engine,
@@ -873,6 +1113,16 @@ const server = createServer(async (req, res) => {
         personaFile: relayConfig.personaFile,
         persona,
         pool: claudePool.status(),
+        embedding: {
+          enabled: relayConfig.embedding.enabled,
+          provider: relayConfig.embedding.provider,
+          model: relayConfig.embedding.model,
+          dimensions: relayConfig.embedding.dimensions,
+          baseUrl: relayConfig.embedding.baseUrl ?? '',
+          hasApiKey: Boolean(embKey),
+          apiKeyPreview: maskApiKey(embKey),
+          apiKeySource: relayConfig.embedding.apiKey ? 'settings' : embKey ? 'env' : 'none',
+        },
         units: Object.fromEntries(
           Object.entries(relayConfig.units).map(([id, u]) => {
             const resolvedKey = resolveUnitApiKey(u)
@@ -906,6 +1156,15 @@ const server = createServer(async (req, res) => {
         maxHandoversPerTurn?: number
         prewarmClaudePool?: boolean
         persona?: string
+        embedding?: {
+          enabled?: boolean
+          provider?: 'gemini' | 'openai-compatible'
+          model?: string
+          dimensions?: 768 | 1536 | 3072
+          baseUrl?: string
+          apiKey?: string
+          clearApiKey?: boolean
+        }
         units?: Partial<
           Record<
             RelayUnitId,
@@ -932,6 +1191,21 @@ const server = createServer(async (req, res) => {
       }
       if (typeof body.prewarmClaudePool === 'boolean') {
         relayConfig.prewarmClaudePool = body.prewarmClaudePool
+      }
+      if (body.embedding && typeof body.embedding === 'object') {
+        const emb = body.embedding
+        if (typeof emb.enabled === 'boolean') relayConfig.embedding.enabled = emb.enabled
+        if (emb.provider === 'gemini' || emb.provider === 'openai-compatible') relayConfig.embedding.provider = emb.provider
+        if (typeof emb.model === 'string' && emb.model.trim()) relayConfig.embedding.model = emb.model.trim()
+        if (emb.dimensions === 768 || emb.dimensions === 1536 || emb.dimensions === 3072) {
+          relayConfig.embedding.dimensions = emb.dimensions
+        }
+        if (typeof emb.baseUrl === 'string') relayConfig.embedding.baseUrl = emb.baseUrl.trim() || undefined
+        if (emb.clearApiKey === true) {
+          relayConfig.embedding.apiKey = undefined
+        } else if (typeof emb.apiKey === 'string' && emb.apiKey.trim()) {
+          relayConfig.embedding.apiKey = emb.apiKey.trim()
+        }
       }
       if (body.units && typeof body.units === 'object') {
         for (const id of ['tier1', 'tier2', 'tier3', 'output'] as const) {
@@ -1486,6 +1760,8 @@ wss.on('connection', (ws: WebSocket) => {
             userText,
             relayConfig,
             relayLog,
+            historyGraph,
+            trajectoryScorer,
             claudePool,
             podPlatform: health.platform,
             podShell: health.shell,

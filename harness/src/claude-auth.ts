@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { getActiveClaudePath } from './claude-updater.ts'
 
 export type ClaudeAuthStatus = {
   loggedIn: boolean
@@ -15,6 +16,8 @@ export type ClaudeAuthStatus = {
  */
 export function resolveClaudeExecutable(claudePath?: string): string {
   if (claudePath) return claudePath
+  const updated = getActiveClaudePath()
+  if (updated) return updated
   const exe = process.platform === 'win32' ? 'claude.exe' : 'claude'
   try {
     return createRequire(import.meta.url).resolve(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/${exe}`)

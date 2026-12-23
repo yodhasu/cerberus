@@ -1,3 +1,6 @@
+import http from 'node:http'
+import https from 'node:https'
+
 export type ToolImageBlock = {
   mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
   data: string
@@ -79,38 +82,73 @@ export class WorkspaceClient {
   }
 
   private async requestJson<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
-    let res: Response
-    try {
-      res = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        headers: {
-          'X-Pod-Token': this.token,
-          ...(init.body && !(init.body instanceof Uint8Array) && !Buffer.isBuffer(init.body)
-            ? { 'Content-Type': 'application/json' }
-            : {}),
-          ...(init.headers || {}),
-        },
-        signal,
-      })
-    } catch (e) {
-      const err = e as Error & { cause?: unknown }
-      const cause =
-        err?.cause instanceof Error
-          ? `${err.cause.name}: ${err.cause.message}`
-          : err?.cause
-            ? String(err.cause)
-            : ''
-      throw new Error(`Pod request ${path} failed: ${err?.message || String(e)}${cause ? ` (${cause})` : ''}`)
+    const url = new URL(`${this.baseUrl}${path}`)
+    const headers: Record<string, string> = {
+      'X-Pod-Token': this.token,
+      ...(init.body && !(init.body instanceof Uint8Array) && !Buffer.isBuffer(init.body)
+        ? { 'Content-Type': 'application/json' }
+        : {}),
+      ...((init.headers as Record<string, string> | undefined) || {}),
     }
-    const text = await res.text()
+    const bodyBuf =
+      init.body == null
+        ? undefined
+        : Buffer.isBuffer(init.body)
+          ? init.body
+          : init.body instanceof Uint8Array
+            ? Buffer.from(init.body)
+            : Buffer.from(String(init.body), 'utf8')
+    if (bodyBuf && !headers['Content-Length'] && !headers['content-length']) {
+      headers['Content-Length'] = String(bodyBuf.byteLength)
+    }
+
+    // Use node:http(s) directly instead of undici fetch() so long-running /exec and /sandbox/run
+    // calls are never killed at undici's 60s/300s headersTimeout/bodyTimeout boundaries.
+    const { status, text } = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+      if (signal?.aborted) {
+        return reject(new Error(`Pod request ${path} aborted`))
+      }
+      const mod = url.protocol === 'https:' ? https : http
+      const req = mod.request(
+        url,
+        { method: init.method || 'GET', headers, timeout: 0 },
+        (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (c: Buffer) => chunks.push(c))
+          res.on('end', () => {
+            cleanup()
+            resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') })
+          })
+          res.on('error', (err) => {
+            cleanup()
+            reject(new Error(`Pod request ${path} failed: ${err.message}`))
+          })
+        },
+      )
+      req.setTimeout(0)
+      const onAbort = () => {
+        req.destroy(new Error('Aborted'))
+      }
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      req.on('error', (err) => {
+        cleanup()
+        reject(new Error(`Pod request ${path} failed: ${err.message}`))
+      })
+      if (bodyBuf) req.write(bodyBuf)
+      req.end()
+    })
+
     let parsed: unknown
     try {
       parsed = text ? JSON.parse(text) : {}
     } catch {
-      parsed = { ok: false, output: text || `HTTP ${res.status}`, isError: true }
+      parsed = { ok: false, output: text || `HTTP ${status}`, isError: true }
     }
-    if (!res.ok && !(parsed && typeof parsed === 'object' && 'output' in parsed)) {
-      throw new Error(`Pod request ${path} failed (${res.status}): ${text.slice(0, 300)}`)
+    if ((status < 200 || status >= 300) && !(parsed && typeof parsed === 'object' && 'output' in parsed)) {
+      throw new Error(`Pod request ${path} failed (${status}): ${text.slice(0, 300)}`)
     }
     return parsed as T
   }

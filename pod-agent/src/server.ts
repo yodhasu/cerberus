@@ -335,6 +335,13 @@ server.on('upgrade', (req, socket, head) => {
   })
 })
 
+// Disable Node HTTP request/socket timeouts so long /exec and /sandbox/run calls
+// are governed solely by their explicit command timeout (not Node's 300s requestTimeout).
+server.requestTimeout = 0
+server.headersTimeout = 0
+server.timeout = 0
+server.keepAliveTimeout = 65_000
+
 server.listen(PORT, HOST, () => {
   console.log(`[pod-agent] pod=${POD_ID} isolation=${ISOLATION_MODE} root=${workspaceRoot} listening=http://${HOST}:${PORT}`)
 })

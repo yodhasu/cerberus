@@ -11,6 +11,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { runLoadSkillLookup } from './claude-catalog.ts'
+import { resolveClaudeExecutable } from './claude-auth.ts'
 import { getLocalDirPluginsForSdk } from './claude-plugins.ts'
 import type { McpHub } from './mcp-hub.ts'
 import type { PodOpResult, PodSkill, WorkspaceClient } from './pod-client.ts'
@@ -34,6 +35,21 @@ export type RelayControlResult =
   | { kind: 'handover'; target: BrainTier; brief: string; artifacts: string[] }
   | { kind: 'finish'; whatToSay: string; bubbleCount: number; reportPath?: string }
 
+export type ReadRelayLogArgs = {
+  sessionId?: string
+  level?: 'turns' | 'entries'
+  limit?: number
+  tail?: number
+  beforeSeq?: number
+  afterSeq?: number
+  aroundSeq?: number
+  windowBefore?: number
+  windowAfter?: number
+  kind?: string
+  tier?: string
+  turnId?: string
+}
+
 export type BoundRelayRuntime = {
   tier: BrainTier
   pod: WorkspaceClient
@@ -52,7 +68,21 @@ export type BoundRelayRuntime = {
     durationMs?: number
     isControlTool?: boolean
   }) => Promise<void> | void
-  onReadRelayLog: (args: { tail?: number; kind?: string; tier?: string }) => Promise<string>
+  onReadRelayLog: (args: ReadRelayLogArgs) => Promise<string>
+  onHistorySearch?: (args: { query: string; sessionId?: string; before?: number; after?: number; hops?: number; topK?: number }) => Promise<string>
+  onHistoryTraverse?: (args: { nodeId: string; hops?: number; before?: number; after?: number }) => Promise<string>
+  onScoreAction?: (args: { sessionId?: string; turnId?: string; format?: 'json' | 'yaml'; includePathAnalysis?: boolean }) => Promise<string>
+  onSkillCandidates?: (args: {
+    action: 'list' | 'validate' | 'promote' | 'deprecate' | 'mark_optimized'
+    candidateId?: string
+    passed?: boolean
+    candidateQuality?: number
+    baselineQuality?: number
+    candidateCost?: number
+    baselineCost?: number
+    riskScore?: number
+    notes?: string
+  }) => Promise<string>
   onHandover: (args: { target: BrainTier; brief: string; artifacts: string[] }) => { ok: boolean; message: string }
   onFinish: (args: { what_to_say: string; bubble_count?: number; report_path?: string }) => { ok: boolean; message: string }
   onControlAccepted: (ctrl: RelayControlResult) => void
@@ -401,15 +431,87 @@ export class ClaudeStandbyPool {
         ),
         tool(
           'read_relay_log',
-          'Read recent entries from the external session relay trace log (tool calls, handovers, earlier turns).',
+          'Paginated reader for session relay traces. Defaults to turn-level summaries; pass level="entries" or turnId to inspect raw tool calls. Supports beforeSeq, afterSeq, aroundSeq (+windowBefore/windowAfter), and cross-session sessionId.',
           {
+            sessionId: z.string().optional(),
+            level: z.enum(['turns', 'entries']).optional(),
+            limit: z.number().optional(),
             tail: z.number().optional(),
+            beforeSeq: z.number().optional(),
+            afterSeq: z.number().optional(),
+            aroundSeq: z.number().optional(),
+            windowBefore: z.number().optional(),
+            windowAfter: z.number().optional(),
             kind: z.string().optional(),
             tier: z.string().optional(),
+            turnId: z.string().optional(),
           },
           (args) =>
             wrapPod('read_relay_log', args, async (rt) => ({
               output: await rt.onReadRelayLog(args),
+            })),
+        ),
+        tool(
+          'history_graph_search',
+          'Hybrid RAG (Gemini Embedding 2 + FTS5) + Ontology Graph search across all sessions. Returns top hits, +/-10 temporal turns around the top hit, and a local 1-2 hop ontology map of linked tickets, PRs, files, and reports.',
+          {
+            query: z.string(),
+            sessionId: z.string().optional(),
+            before: z.number().optional(),
+            after: z.number().optional(),
+            hops: z.number().optional(),
+            topK: z.number().optional(),
+          },
+          (args) =>
+            wrapPod('history_graph_search', args, async (rt) => ({
+              output: rt.onHistorySearch ? await rt.onHistorySearch(args) : 'History graph search is not enabled.',
+            })),
+        ),
+        tool(
+          'history_graph_traverse',
+          'Traverse the chat ontology graph from a turnId or entityId (e.g. "ticket:FDAE-4104", "file:src/...") to inspect connected turns across sessions and its temporal window.',
+          {
+            nodeId: z.string(),
+            hops: z.number().optional(),
+            before: z.number().optional(),
+            after: z.number().optional(),
+          },
+          (args) =>
+            wrapPod('history_graph_traverse', args, async (rt) => ({
+              output: rt.onHistoryTraverse ? await rt.onHistoryTraverse(args) : 'History graph traverse is not enabled.',
+            })),
+        ),
+        tool(
+          'score_action',
+          'Deterministic (0-LLM) trajectory scorer and bounded A* path analyzer for a completed turn. Emits JSON or YAML report card.',
+          {
+            sessionId: z.string().optional(),
+            turnId: z.string().optional(),
+            format: z.enum(['json', 'yaml']).optional(),
+            includePathAnalysis: z.boolean().optional(),
+          },
+          (args) =>
+            wrapPod('score_action', args, async (rt) => ({
+              output: rt.onScoreAction ? await rt.onScoreAction(args) : 'Trajectory scorer is not enabled.',
+            })),
+        ),
+        tool(
+          'skill_candidates',
+          'List, validate, promote, or deprecate trajectory-derived skill candidates (requires deterministic validation before promotion).',
+          {
+            action: z.enum(['list', 'validate', 'promote', 'deprecate', 'mark_optimized']),
+            candidateId: z.string().optional(),
+            passed: z.boolean().optional(),
+            candidateQuality: z.number().optional(),
+            baselineQuality: z.number().optional(),
+            candidateCost: z.number().optional(),
+            baselineCost: z.number().optional(),
+            riskScore: z.number().optional(),
+            notes: z.string().optional(),
+          },
+          (args) =>
+            wrapPod('skill_candidates', args, async (rt) => ({
+              output: rt.onSkillCandidates ? await rt.onSkillCandidates(args) : 'Skill candidate store is not enabled.',
             })),
         ),
         tool(
@@ -499,6 +601,7 @@ export class ClaudeStandbyPool {
       prompt: channel.iterable,
       options: {
         cwd: effectiveCwd,
+        pathToClaudeCodeExecutable: resolveClaudeExecutable(),
         persistSession: false,
         model: unit.model,
         ...(unit.reasoningEffort ? { effort: unit.reasoningEffort } : {}),
@@ -511,6 +614,8 @@ export class ClaudeStandbyPool {
         allowDangerouslySkipPermissions: true,
         includePartialMessages: true,
         mcpServers: { workspace: workspaceServer },
+        // Expose workspace MCP relay control tools eagerly without a ToolSearch round-trip.
+        env: { ...process.env, ENABLE_TOOL_SEARCH: 'false' },
         stderr: (chunk: string) => {
           const line = chunk.trim()
           if (line) {

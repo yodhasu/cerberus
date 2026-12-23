@@ -24,12 +24,25 @@ export type RelayUnitConfig = {
   customCapabilities?: string
 }
 
+export type EmbeddingProviderKind = 'gemini' | 'openai-compatible'
+export type EmbeddingDimensions = 768 | 1536 | 3072
+
+export type EmbeddingConfig = {
+  enabled: boolean
+  provider: EmbeddingProviderKind
+  model: string
+  dimensions: EmbeddingDimensions
+  baseUrl?: string
+  apiKey?: string
+}
+
 export type PersistedRelaySettings = {
   engine?: 'claude-code' | 'custom' | 'relay'
   maxHandoversPerTurn?: number
   prewarmClaudePool?: boolean
   localWorkspacePath?: string
   recentWorkspaces?: string[]
+  embedding?: Partial<EmbeddingConfig>
   units?: Partial<
     Record<
       RelayUnitId,
@@ -50,6 +63,7 @@ export type PersistedRelaySettings = {
 
 export type RelayConfig = {
   units: Record<RelayUnitId, RelayUnitConfig>
+  embedding: EmbeddingConfig
   maxHandoversPerTurn: number
   personaFile: string
   prewarmClaudePool: boolean
@@ -112,6 +126,15 @@ export function createDefaultRelayConfig(harnessDataDir: string): RelayConfig {
         maxSteps: 1,
       },
     },
+    embedding: {
+      enabled: process.env.EMBEDDING_ENABLED !== '0',
+      provider: (process.env.EMBEDDING_PROVIDER === 'openai-compatible' ? 'openai-compatible' : 'gemini') as EmbeddingProviderKind,
+      model: process.env.EMBEDDING_MODEL || 'gemini-embedding-2',
+      dimensions: ([768, 1536, 3072].includes(Number(process.env.EMBEDDING_DIMENSIONS))
+        ? Number(process.env.EMBEDDING_DIMENSIONS)
+        : 1536) as EmbeddingDimensions,
+      baseUrl: process.env.EMBEDDING_BASE_URL || 'https://generativelanguage.googleapis.com',
+    },
     maxHandoversPerTurn: Number(process.env.RELAY_MAX_HANDOVERS ?? 0), // 0 = unlimited (progress-gated bounce guard still active)
     personaFile: process.env.RELAY_PERSONA_FILE || join(harnessDataDir, 'output-persona.md'),
     prewarmClaudePool: process.env.RELAY_PREWARM !== '0',
@@ -166,6 +189,17 @@ export async function loadPersistedRelaySettings(
     if (Array.isArray(saved.recentWorkspaces)) {
       relayConfig.recentWorkspaces = saved.recentWorkspaces.filter((p): p is string => typeof p === 'string' && Boolean(p.trim())).slice(0, 8)
     }
+    if (saved.embedding && typeof saved.embedding === 'object') {
+      const emb = saved.embedding
+      if (typeof emb.enabled === 'boolean') relayConfig.embedding.enabled = emb.enabled
+      if (emb.provider === 'gemini' || emb.provider === 'openai-compatible') relayConfig.embedding.provider = emb.provider
+      if (typeof emb.model === 'string' && emb.model.trim()) relayConfig.embedding.model = emb.model.trim()
+      if (emb.dimensions === 768 || emb.dimensions === 1536 || emb.dimensions === 3072) {
+        relayConfig.embedding.dimensions = emb.dimensions
+      }
+      if (typeof emb.baseUrl === 'string') relayConfig.embedding.baseUrl = emb.baseUrl.trim() || undefined
+      if (typeof emb.apiKey === 'string') relayConfig.embedding.apiKey = emb.apiKey.trim() || undefined
+    }
     if (saved.units && typeof saved.units === 'object') {
       for (const id of ['tier1', 'tier2', 'tier3', 'output'] as const) {
         const patch = saved.units[id]
@@ -203,6 +237,14 @@ export async function savePersistedRelaySettings(
     prewarmClaudePool: relayConfig.prewarmClaudePool,
     ...(relayConfig.localWorkspacePath ? { localWorkspacePath: relayConfig.localWorkspacePath } : {}),
     ...(relayConfig.recentWorkspaces.length ? { recentWorkspaces: relayConfig.recentWorkspaces.slice(0, 8) } : {}),
+    embedding: {
+      enabled: relayConfig.embedding.enabled,
+      provider: relayConfig.embedding.provider,
+      model: relayConfig.embedding.model,
+      dimensions: relayConfig.embedding.dimensions,
+      baseUrl: relayConfig.embedding.baseUrl,
+      apiKey: relayConfig.embedding.apiKey,
+    },
     units: {
       tier1: {
         backend: relayConfig.units.tier1.backend,
@@ -256,6 +298,14 @@ export function maskApiKey(key?: string): string | undefined {
   const k = key.trim()
   if (k.length <= 8) return '****'
   return `${k.slice(0, 4)}...${k.slice(-4)}`
+}
+
+export function resolveEmbeddingApiKey(cfg: EmbeddingConfig): string | undefined {
+  if (cfg.apiKey?.trim()) return cfg.apiKey.trim()
+  if (cfg.provider === 'gemini') {
+    return process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || undefined
+  }
+  return process.env.OPENAI_API_KEY?.trim() || process.env.EMBEDDING_API_KEY?.trim() || undefined
 }
 
 export function resolveUnitApiKey(unit: RelayUnitConfig): string | undefined {
@@ -377,14 +427,18 @@ export function buildTierSystemPrompt(
         ? 'Shell: Windows PowerShell 5.1 (not bash). Your cwd is already the workspace root — use relative paths, `;` instead of `&&`, and prefer `Glob`/`Grep` over recursive Get-ChildItem.'
         : 'Shell: /bin/bash. Your cwd is already the workspace root. Prefer `Glob`/`Grep` or `rg` over recursive `find`/`grep -r`.'
 
+  const handoverToolName = nativeClaudeSkills ? 'mcp__workspace__handoverTask' : 'handoverTask'
+  const finishToolName = nativeClaudeSkills ? 'mcp__workspace__finishTask' : 'finishTask'
+
   const sharedHeader = [
     `You are ${tier.toUpperCase()} in Project Cerberus's 3-tier relay.`,
     `Workspace pod: platform=${podPlatform}, isolation=${podIsolation}, workspace=/workspace.`,
     shellNote,
     '',
     'Relay Contract:',
-    '- You are stateless (no full chat history). Call `read_relay_log()` only if you need raw earlier traces missing from the brief.',
-    '- End every run with either `handoverTask(target, brief, artifacts?)` or `finishTask(what_to_say, bubble_count, report_path?)`.',
+    '- You are stateless (no full chat history). Use `history_graph_search` / `history_graph_traverse` for cross-session RAG + ontology recall, or paginated `read_relay_log(level?, beforeSeq?, afterSeq?, aroundSeq?)` when you need raw earlier traces.',
+    '- Use `score_action()` / `skill_candidates()` when asked to score a trajectory or manage skill promotion.',
+    `- End every run with either \`${handoverToolName}(target, brief, artifacts?)\` or \`${finishToolName}(what_to_say, bubble_count, report_path?)\`.`,
     '- The user\'s original request is already passed verbatim under `# User Task`. On upward/lateral handovers (tier1 -> tier2/3, tier2 -> tier3), only state what you already did (or "none — immediate route") and why you are handing over; never tell a higher tier how to do its job.',
     '- Do not bounce back to a tier that already handed off to you unless you did concrete work first.',
   ].join('\n')
@@ -392,11 +446,11 @@ export function buildTierSystemPrompt(
   const tierPolicy: Record<BrainTier, string> = {
     tier1: [
       '',
-      'TIER 1 (Frontline — simple tasks only):',
-      '- Handle simple, quick tasks that need little to no complex reasoning (quick questions, basic file checks, git status/diff/log/commit, tiny obvious 1-spot edits), then call `finishTask()`.',
-      '- Hand off immediately to `tier2` for real coding/editing/implementation work where the target is clear.',
-      '- Hand off immediately to `tier3` for investigating/checking why something happened, debugging unclear issues, or anything needing real reasoning/analysis.',
-      '- If borderline, hand off rather than guessing.',
+      'TIER 1 (Frontline — simple tasks & routing):',
+      `- Handle simple, quick tasks that need little to no complex reasoning (quick questions, basic file checks, git status/diff/log/commit, tiny obvious 1-spot edits), then call \`${finishToolName}()\`.`,
+      '- Hand off immediately to `tier2` for coding, editing, implementation, tests, PRs, scripts, and routine code/log/ticket checks or straightforward debugging.',
+      '- Hand off directly to `tier3` ONLY for genuinely complex multi-system RCA, ambiguous architectural/design decisions, or deep cross-service analysis that `tier2` should not attempt first.',
+      '- When in doubt between `tier2` and `tier3`, prefer `tier2` — it can escalate to `tier3` if blocked.',
     ].join('\n'),
     tier2: [
       '',

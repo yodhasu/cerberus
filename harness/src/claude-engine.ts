@@ -3,6 +3,7 @@ import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { runLoadSkillLookup } from './claude-catalog.ts'
 import { getLocalDirPluginsForSdk } from './claude-plugins.ts'
+import { resolveClaudeExecutable } from './claude-auth.ts'
 import type { McpHub } from './mcp-hub.ts'
 import type { PodSkill, WorkspaceClient } from './pod-client.ts'
 import type { HarnessEvent, RateLimitWindow, SessionStats } from './tools.ts'
@@ -218,6 +219,7 @@ export async function runClaudeSdkTurn(opts: {
       prompt: opts.prompt,
       options: {
         cwd: opts.claudeCwd,
+        pathToClaudeCodeExecutable: resolveClaudeExecutable(),
         ...(existingFile ? { resume: opts.sessionId } : { sessionId: opts.sessionId }),
         ...(opts.model ? { model: opts.model } : {}),
         systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.systemPrompt },

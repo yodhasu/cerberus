@@ -256,6 +256,17 @@ export interface PoolSlotStatus {
   effort?: string
 }
 
+export interface EmbeddingSettings {
+  enabled: boolean
+  provider: 'gemini' | 'openai-compatible'
+  model: string
+  dimensions: 768 | 1536 | 3072
+  baseUrl: string
+  hasApiKey: boolean
+  apiKeyPreview?: string
+  apiKeySource: 'settings' | 'env' | 'none'
+}
+
 export interface RelaySettingsData {
   engine: EngineMode
   maxHandoversPerTurn: number
@@ -263,6 +274,7 @@ export interface RelaySettingsData {
   personaFile: string
   persona: string
   pool: Record<string, PoolSlotStatus>
+  embedding?: EmbeddingSettings
   units: Record<RelayUnitId, RelayUnitSettings>
 }
 

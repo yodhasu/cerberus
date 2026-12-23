@@ -82,10 +82,11 @@ export async function podExec(
   if (!rawCommand) return { output: 'command is required.', isError: true }
 
   const cwd = resolveConfinedPath(params.cwd || '.', workspaceRoot)
-  const timeoutMs =
-    typeof params.timeout === 'number' && params.timeout > 0
-      ? Math.min(Math.floor(params.timeout), MAX_TIMEOUT_MS)
-      : DEFAULT_TIMEOUT_MS
+  // Models occasionally pass seconds (e.g. 30, 120, 240) into the millisecond `timeout` field.
+  // Normalize values <= 600 as seconds so commands are never insta-killed at 30ms–240ms.
+  const rawTimeout = typeof params.timeout === 'number' && Number.isFinite(params.timeout) && params.timeout > 0 ? params.timeout : undefined
+  const normalizedMs = rawTimeout !== undefined ? (rawTimeout <= 600 ? rawTimeout * 1000 : rawTimeout) : DEFAULT_TIMEOUT_MS
+  const timeoutMs = Math.min(Math.max(Math.floor(normalizedMs), 1_000), MAX_TIMEOUT_MS)
 
   const isWin = process.platform === 'win32'
   const shell = detectPodShell()

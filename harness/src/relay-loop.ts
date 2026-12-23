@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { BrainCapabilityRegistry } from './capabilities.ts'
-import type { ClaudeStandbyPool, BoundRelayRuntime, RelayControlResult } from './claude-pool.ts'
+import type { ClaudeStandbyPool, BoundRelayRuntime, ReadRelayLogArgs, RelayControlResult } from './claude-pool.ts'
+import type { HistoryGraphStore } from './history-graph.ts'
 import type { McpHub } from './mcp-hub.ts'
 import type { PodSkill, WorkspaceClient } from './pod-client.ts'
 import { estimateCostUsd, getModelProfile } from './providers/catalog.ts'
@@ -22,6 +23,7 @@ import {
   type RelayUnitConfig,
 } from './relay-config.ts'
 import type { RelayLogStore } from './relay-log.ts'
+import { scoreCerberusTurn, toYaml, type TrajectoryScorerStore } from './trajectory-scorer.ts'
 import {
   createMinimalTools,
   StreamingToolExecutor,
@@ -182,7 +184,11 @@ async function runClaudeBrainUnit(opts: {
   stats: SessionStats
   signal: AbortSignal
   emit: (ev: HarnessEvent) => void
-  onReadRelayLog: (args: { tail?: number; kind?: string; tier?: string }) => Promise<string>
+  onReadRelayLog: (args: ReadRelayLogArgs) => Promise<string>
+  onHistorySearch?: BoundRelayRuntime['onHistorySearch']
+  onHistoryTraverse?: BoundRelayRuntime['onHistoryTraverse']
+  onScoreAction?: BoundRelayRuntime['onScoreAction']
+  onSkillCandidates?: BoundRelayRuntime['onSkillCandidates']
   onToolLog: (ev: {
     phase: 'start' | 'done'
     id: string
@@ -282,6 +288,10 @@ async function runClaudeBrainUnit(opts: {
     signal: opts.signal,
     emit: opts.emit,
     onReadRelayLog: opts.onReadRelayLog,
+    onHistorySearch: opts.onHistorySearch,
+    onHistoryTraverse: opts.onHistoryTraverse,
+    onScoreAction: opts.onScoreAction,
+    onSkillCandidates: opts.onSkillCandidates,
     onToolEvent: async (ev) => {
       if (ev.phase === 'start' && !ev.isControlTool) toolCalls += 1
       await opts.onToolLog(ev)
@@ -558,7 +568,11 @@ async function runProviderBrainUnit(opts: {
   stats: SessionStats
   signal: AbortSignal
   emit: (ev: HarnessEvent) => void
-  onReadRelayLog: (args: { tail?: number; kind?: string; tier?: string }) => Promise<string>
+  onReadRelayLog: (args: ReadRelayLogArgs) => Promise<string>
+  onHistorySearch?: BoundRelayRuntime['onHistorySearch']
+  onHistoryTraverse?: BoundRelayRuntime['onHistoryTraverse']
+  onScoreAction?: BoundRelayRuntime['onScoreAction']
+  onSkillCandidates?: BoundRelayRuntime['onSkillCandidates']
   onToolLog: (ev: {
     phase: 'start' | 'done'
     id: string
@@ -611,22 +625,159 @@ async function runProviderBrainUnit(opts: {
   const controlTools: MinimalTool[] = [
     {
       name: 'read_relay_log',
-      description: 'Read recent entries from the external session relay trace log (tool calls, handovers, earlier turns).',
+      description:
+        'Paginated reader for session relay traces. Defaults to turn-level summaries; pass level="entries" or turnId to inspect raw tool calls. Supports beforeSeq, afterSeq, aroundSeq (+windowBefore/windowAfter), and cross-session sessionId.',
       inputSchema: {
         type: 'object',
         properties: {
-          tail: { type: 'number', description: 'Number of recent entries to return (default 25).' },
-          kind: { type: 'string', description: 'Optional filter: user_task, tool_call, tool_result, handover, finish.' },
-          tier: { type: 'string', description: 'Optional filter: tier1, tier2, tier3.' },
+          sessionId: { type: 'string' },
+          level: { type: 'string', enum: ['turns', 'entries'] },
+          limit: { type: 'number' },
+          tail: { type: 'number' },
+          beforeSeq: { type: 'number' },
+          afterSeq: { type: 'number' },
+          aroundSeq: { type: 'number' },
+          windowBefore: { type: 'number' },
+          windowAfter: { type: 'number' },
+          kind: { type: 'string' },
+          tier: { type: 'string' },
+          turnId: { type: 'string' },
         },
       },
       isConcurrencySafe: true,
       async run(input) {
         return {
           output: await opts.onReadRelayLog({
+            sessionId: typeof input.sessionId === 'string' ? input.sessionId : undefined,
+            level: input.level === 'turns' || input.level === 'entries' ? input.level : undefined,
+            limit: typeof input.limit === 'number' ? input.limit : undefined,
             tail: typeof input.tail === 'number' ? input.tail : undefined,
+            beforeSeq: typeof input.beforeSeq === 'number' ? input.beforeSeq : undefined,
+            afterSeq: typeof input.afterSeq === 'number' ? input.afterSeq : undefined,
+            aroundSeq: typeof input.aroundSeq === 'number' ? input.aroundSeq : undefined,
+            windowBefore: typeof input.windowBefore === 'number' ? input.windowBefore : undefined,
+            windowAfter: typeof input.windowAfter === 'number' ? input.windowAfter : undefined,
             kind: typeof input.kind === 'string' ? input.kind : undefined,
             tier: typeof input.tier === 'string' ? input.tier : undefined,
+            turnId: typeof input.turnId === 'string' ? input.turnId : undefined,
+          }),
+        }
+      },
+    },
+    {
+      name: 'history_graph_search',
+      description:
+        'Hybrid RAG (Gemini Embedding 2 + FTS5) + Ontology Graph search across all sessions. Returns top hits, +/-10 temporal turns, and a local 1-2 hop ontology map.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          sessionId: { type: 'string' },
+          before: { type: 'number' },
+          after: { type: 'number' },
+          hops: { type: 'number' },
+          topK: { type: 'number' },
+        },
+        required: ['query'],
+      },
+      isConcurrencySafe: true,
+      async run(input) {
+        if (!opts.onHistorySearch) return { output: 'History graph search is not enabled.', isError: true }
+        return {
+          output: await opts.onHistorySearch({
+            query: String(input.query ?? ''),
+            sessionId: typeof input.sessionId === 'string' ? input.sessionId : undefined,
+            before: typeof input.before === 'number' ? input.before : undefined,
+            after: typeof input.after === 'number' ? input.after : undefined,
+            hops: typeof input.hops === 'number' ? input.hops : undefined,
+            topK: typeof input.topK === 'number' ? input.topK : undefined,
+          }),
+        }
+      },
+    },
+    {
+      name: 'history_graph_traverse',
+      description: 'Traverse the chat ontology graph from a turnId or entityId (e.g. "ticket:FDAE-4104", "file:src/...") to inspect connected turns and temporal window.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string' },
+          hops: { type: 'number' },
+          before: { type: 'number' },
+          after: { type: 'number' },
+        },
+        required: ['nodeId'],
+      },
+      isConcurrencySafe: true,
+      async run(input) {
+        if (!opts.onHistoryTraverse) return { output: 'History graph traverse is not enabled.', isError: true }
+        return {
+          output: await opts.onHistoryTraverse({
+            nodeId: String(input.nodeId ?? ''),
+            hops: typeof input.hops === 'number' ? input.hops : undefined,
+            before: typeof input.before === 'number' ? input.before : undefined,
+            after: typeof input.after === 'number' ? input.after : undefined,
+          }),
+        }
+      },
+    },
+    {
+      name: 'score_action',
+      description: 'Deterministic (0-LLM) trajectory scorer and bounded A* path analyzer for a completed turn. Emits JSON or YAML report card.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string' },
+          turnId: { type: 'string' },
+          format: { type: 'string', enum: ['json', 'yaml'] },
+          includePathAnalysis: { type: 'boolean' },
+        },
+      },
+      isConcurrencySafe: true,
+      async run(input) {
+        if (!opts.onScoreAction) return { output: 'Trajectory scorer is not enabled.', isError: true }
+        return {
+          output: await opts.onScoreAction({
+            sessionId: typeof input.sessionId === 'string' ? input.sessionId : undefined,
+            turnId: typeof input.turnId === 'string' ? input.turnId : undefined,
+            format: input.format === 'yaml' ? 'yaml' : 'json',
+            includePathAnalysis: typeof input.includePathAnalysis === 'boolean' ? input.includePathAnalysis : undefined,
+          }),
+        }
+      },
+    },
+    {
+      name: 'skill_candidates',
+      description: 'List, validate, promote, or deprecate trajectory-derived skill candidates.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'validate', 'promote', 'deprecate', 'mark_optimized'] },
+          candidateId: { type: 'string' },
+          passed: { type: 'boolean' },
+          candidateQuality: { type: 'number' },
+          baselineQuality: { type: 'number' },
+          candidateCost: { type: 'number' },
+          baselineCost: { type: 'number' },
+          riskScore: { type: 'number' },
+          notes: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      isConcurrencySafe: false,
+      async run(input) {
+        if (!opts.onSkillCandidates) return { output: 'Skill candidate store is not enabled.', isError: true }
+        return {
+          output: await opts.onSkillCandidates({
+            action: (input.action as 'list' | 'validate' | 'promote' | 'deprecate' | 'mark_optimized') || 'list',
+            candidateId: typeof input.candidateId === 'string' ? input.candidateId : undefined,
+            passed: typeof input.passed === 'boolean' ? input.passed : undefined,
+            candidateQuality: typeof input.candidateQuality === 'number' ? input.candidateQuality : undefined,
+            baselineQuality: typeof input.baselineQuality === 'number' ? input.baselineQuality : undefined,
+            candidateCost: typeof input.candidateCost === 'number' ? input.candidateCost : undefined,
+            baselineCost: typeof input.baselineCost === 'number' ? input.baselineCost : undefined,
+            riskScore: typeof input.riskScore === 'number' ? input.riskScore : undefined,
+            notes: typeof input.notes === 'string' ? input.notes : undefined,
           }),
         }
       },
@@ -1033,6 +1184,8 @@ export async function runRelayTurn(opts: {
   userText: string
   relayConfig: RelayConfig
   relayLog: RelayLogStore
+  historyGraph?: HistoryGraphStore
+  trajectoryScorer?: TrajectoryScorerStore
   claudePool: ClaudeStandbyPool
   podPlatform: string
   podShell?: 'git-bash' | 'powershell' | 'bash'
@@ -1168,8 +1321,72 @@ export async function runRelayTurn(opts: {
       }
     }
 
-    const onReadRelayLog = (args: { tail?: number; kind?: string; tier?: string }) =>
-      opts.relayLog.queryFormatted(opts.sessionId, args)
+    const onReadRelayLog = (args: ReadRelayLogArgs) =>
+      opts.relayLog.queryFormatted(args.sessionId || opts.sessionId, args)
+
+    const onHistorySearch: BoundRelayRuntime['onHistorySearch'] = opts.historyGraph
+      ? async (args) => {
+          const res = await opts.historyGraph!.search({
+            query: args.query,
+            sessionId: args.sessionId,
+            before: args.before,
+            after: args.after,
+            hops: args.hops,
+            topK: args.topK,
+            embeddingCfg: opts.relayConfig.embedding,
+          })
+          return res.formatted
+        }
+      : undefined
+
+    const onHistoryTraverse: BoundRelayRuntime['onHistoryTraverse'] = opts.historyGraph
+      ? async (args) => opts.historyGraph!.traverse(args).formatted
+      : undefined
+
+    const onScoreAction: BoundRelayRuntime['onScoreAction'] = async (args) => {
+      const sid = args.sessionId || opts.sessionId
+      const entries = await opts.relayLog.read(sid)
+      const targetTurnId = args.turnId || [...entries].reverse().find((e) => e.turnId !== turnId)?.turnId || turnId
+      const report = scoreCerberusTurn({
+        sessionId: sid,
+        turnId: targetTurnId,
+        entries,
+        workspaceRoot: opts.workspaceCwd,
+      })
+      if (args.includePathAnalysis === false) {
+        report.path_analysis.candidate_path = []
+      }
+      opts.trajectoryScorer?.saveReport(report)
+      return args.format === 'yaml' ? toYaml(report) : JSON.stringify(report, null, 2)
+    }
+
+    const onSkillCandidates: BoundRelayRuntime['onSkillCandidates'] = opts.trajectoryScorer
+      ? async (args) => {
+          const st = opts.trajectoryScorer!
+          if (args.action === 'list') return JSON.stringify(st.listCandidates(), null, 2)
+          if (!args.candidateId) return JSON.stringify({ ok: false, error: 'candidateId is required' })
+          if (args.action === 'validate') {
+            return JSON.stringify(
+              st.recordValidation({
+                candidateId: args.candidateId,
+                passed: args.passed === true,
+                candidateQuality: args.candidateQuality ?? 0.9,
+                baselineQuality: args.baselineQuality ?? 0.85,
+                candidateCost: args.candidateCost ?? 1,
+                baselineCost: args.baselineCost ?? 2,
+                riskScore: args.riskScore ?? 0.2,
+                notes: args.notes,
+              }),
+              null,
+              2,
+            )
+          }
+          if (args.action === 'promote') return JSON.stringify(st.promoteCandidate(args.candidateId), null, 2)
+          if (args.action === 'deprecate') return JSON.stringify(st.deprecateCandidate(args.candidateId), null, 2)
+          if (args.action === 'mark_optimized') return JSON.stringify(st.markOptimized(args.candidateId), null, 2)
+          return JSON.stringify({ ok: false, error: 'unknown action' })
+        }
+      : undefined
 
     const onHandoverCheck = (args: { target: BrainTier; brief: string; artifacts: string[] }) => {
       const check = guard.checkAndAcceptHandover(activeTier, args.target)
@@ -1212,6 +1429,10 @@ export async function runRelayTurn(opts: {
             signal: opts.signal,
             emit: opts.emit,
             onReadRelayLog,
+            onHistorySearch,
+            onHistoryTraverse,
+            onScoreAction,
+            onSkillCandidates,
             onToolLog,
             onHandoverCheck,
             onFinishCheck,
@@ -1231,6 +1452,10 @@ export async function runRelayTurn(opts: {
             signal: opts.signal,
             emit: opts.emit,
             onReadRelayLog,
+            onHistorySearch,
+            onHistoryTraverse,
+            onScoreAction,
+            onSkillCandidates,
             onToolLog,
             onHandoverCheck,
             onFinishCheck,
@@ -1248,6 +1473,7 @@ export async function runRelayTurn(opts: {
       tokensOut: runRes.usage.outputTokens,
       cacheRead: runRes.usage.cacheReadTokens,
       costUsd: runRes.costUsd,
+      ...(runRes.error ? { error: runRes.error } : {}),
     })
 
     totalCostUsd += runRes.costUsd
@@ -1486,6 +1712,15 @@ export async function runRelayTurn(opts: {
     rawText: outRes.rawText,
     durationMs: outRes.durationMs,
   })
+
+  if (opts.historyGraph) {
+    const graph = opts.historyGraph
+    const embCfg = opts.relayConfig.embedding
+    void opts.relayLog
+      .read(opts.sessionId)
+      .then((entries) => graph.indexSessionFromEntries(opts.sessionId, entries, embCfg, { onlyTurnId: turnId }))
+      .catch((e) => console.warn('[history-graph] post-turn index failed:', e instanceof Error ? e.message : e))
+  }
 
   opts.emit({
     t: 'relay_output_done',

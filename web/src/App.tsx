@@ -355,6 +355,10 @@ export default function App() {
             brains={backend.brains}
             onOpenSettings={() => openOrFocusPopup('settings')}
             onPrewarm={() => void backend.prewarmStandbys()}
+            onSendDirective={(text) => {
+              backend.dispatchDirective(text)
+              closePopup('telemetry')
+            }}
           />
         </Suspense>
       </NaviWindow>

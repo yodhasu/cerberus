@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "start": "node src/server.ts",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "score-action": "node bin/score-action.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.309",
+    "@anthropic-ai/claude-agent-sdk": "0.3.357",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "ws": "^8.18.3",
     "zod": "^4.6.7"

@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useState } from 'react'
 import {
   BrainId,
   BrainUnit,
@@ -23,6 +24,17 @@ interface TelemetryViewProps {
   brains: Record<BrainId, BrainUnit>
   onOpenSettings: () => void
   onPrewarm: () => void
+  onSendDirective?: (text: string) => void
+}
+
+interface SkillCandidateRow {
+  candidateId: string
+  sourceReportId: string
+  title: string
+  state: string
+  baselineCost: number
+  candidateCost: number | null
+  procedure: string[]
 }
 
 function QuotaMeter({
@@ -92,11 +104,62 @@ export function TelemetryView({
   brains,
   onOpenSettings,
   onPrewarm,
+  onSendDirective,
 }: TelemetryViewProps) {
   const units = relaySettings?.units
   const pool = relaySettings?.pool || {}
   const apiSpend = typeof stats.apiCostUsd === 'number' ? stats.apiCostUsd : stats.costUsd
   const claudeSubEquiv = typeof stats.claudeSubCostUsd === 'number' ? stats.claudeSubCostUsd : 0
+  const [candidates, setCandidates] = useState<SkillCandidateRow[]>([])
+  const [showArchived, setShowArchived] = useState(false)
+  const [scoringAll, setScoringAll] = useState(false)
+  const [scoreNote, setScoreNote] = useState('')
+
+  const loadCandidates = useCallback(async (archived = showArchived) => {
+    try {
+      const res = await fetch(`/api/skill-candidates?includeArchived=${archived ? '1' : '0'}`)
+      const data = (await res.json()) as { ok?: boolean; candidates?: SkillCandidateRow[] }
+      if (data.ok && Array.isArray(data.candidates)) setCandidates(data.candidates)
+    } catch {
+      // ignore
+    }
+  }, [showArchived])
+
+  useEffect(() => {
+    void loadCandidates(showArchived)
+  }, [loadCandidates, showArchived])
+
+  const handleScoreAll = async () => {
+    setScoringAll(true)
+    setScoreNote('Scoring all sessions...')
+    try {
+      const res = await fetch('/api/score-action/all', { method: 'POST' })
+      const data = (await res.json()) as { ok?: boolean; sessions?: number; scored?: number; candidates?: SkillCandidateRow[] }
+      if (data.ok) {
+        if (Array.isArray(data.candidates)) setCandidates(data.candidates)
+        else await loadCandidates()
+        setScoreNote(`Scored ${data.scored ?? 0} turns across ${data.sessions ?? 0} sessions`)
+      }
+    } catch (e) {
+      setScoreNote(e instanceof Error ? e.message : 'Scoring failed')
+    } finally {
+      setScoringAll(false)
+    }
+  }
+
+  const handleMarkOptimized = async (candidateId: string) => {
+    await fetch('/api/skill-candidates/mark-optimized', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidateId }),
+    }).catch(() => {})
+    await loadCandidates()
+  }
+
+  const handleOneClickOptimize = (c: SkillCandidateRow) => {
+    const prompt = `Investigate scored trajectory ${c.candidateId} (report ${c.sourceReportId}, task: "${c.title}", baseline cost ${c.baselineCost} -> ${c.candidateCost ?? '?'}). Use score_action / read_relay_log to inspect the bottleneck, apply or validate the optimization, and then call skill_candidates({ action: "mark_optimized", candidateId: "${c.candidateId}" }) so it clears from the active queue while preserving logs.`
+    onSendDirective?.(prompt)
+  }
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#07090C]">
@@ -249,6 +312,82 @@ export function TelemetryView({
             </article>
           )
         })}
+      </section>
+
+      {/* Trajectory Optimization Queue (One-Click Optimize) */}
+      <section className="p-4 bg-[#0D1117] border border-[#263040] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1B222E]">
+          <div className="space-y-0.5">
+            <div className="font-display text-xs font-bold tracking-[0.14em] text-[#E87D24] uppercase">
+              TRAJECTORY OPTIMIZATION QUEUE ({candidates.length})
+            </div>
+            {scoreNote && <div className="text-[11px] font-mono-tabular text-[#8E98A8]">{scoreNote}</div>}
+          </div>
+          <div className="flex items-center gap-2 text-xs font-mono-tabular">
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className="px-2.5 py-1 border border-[#263040] bg-[#10141C] text-[#98A3B3] hover:text-[#E6EAF0] cursor-pointer"
+            >
+              {showArchived ? 'Hide Archive' : 'Show Archive'}
+            </button>
+            <button
+              type="button"
+              disabled={scoringAll}
+              onClick={() => void handleScoreAll()}
+              className="px-3 py-1 border border-[#34BDF2]/60 bg-[#0E2433] text-[#6EE0FF] hover:bg-[#143347] disabled:opacity-40 cursor-pointer"
+            >
+              {scoringAll ? 'Scoring...' : 'Score All Sessions'}
+            </button>
+          </div>
+        </div>
+
+        {candidates.length === 0 ? (
+          <div className="text-xs font-mono-tabular text-[#677284]">
+            No active optimization candidates. Click &quot;Score All Sessions&quot; to analyze recorded relay logs.
+          </div>
+        ) : (
+          <div className="space-y-2 max-h-[240px] overflow-y-auto pr-1">
+            {candidates.map((c) => {
+              const isDone = c.state === 'optimized' || c.state === 'promoted'
+              return (
+                <div
+                  key={c.candidateId}
+                  className="p-2.5 bg-[#07090C] border border-[#263040] flex flex-wrap items-center justify-between gap-2 text-xs font-mono-tabular"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-[#E6EAF0] truncate" title={c.title}>
+                      {c.title}
+                    </div>
+                    <div className="text-[11px] text-[#8E98A8]">
+                      {c.candidateId} · cost {c.baselineCost} → {c.candidateCost ?? '?'} ·{' '}
+                      <span className={isDone ? 'text-[#49D698]' : 'text-[#F79A43]'}>{c.state}</span>
+                    </div>
+                  </div>
+                  {!isDone && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleOneClickOptimize(c)}
+                        className="px-2.5 py-1 bg-[#E87D24] text-[#07090C] font-display text-[11px] font-bold tracking-wider hover:bg-[#F79A43] cursor-pointer"
+                      >
+                        ⚡ OPTIMIZE
+                      </button>
+                      <button
+                        type="button"
+                        title="Mark as optimized (removes from active list, keeps logs)"
+                        onClick={() => void handleMarkOptimized(c.candidateId)}
+                        className="px-2 py-1 border border-[#263040] bg-[#10141C] text-[#98A3B3] hover:text-[#49D698] cursor-pointer"
+                      >
+                        ✓
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
       </section>
 
       {/* Pod Runtime Bar */}
